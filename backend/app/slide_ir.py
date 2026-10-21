@@ -28,6 +28,13 @@ class Fill(IRModel):
         return value.upper()
 
 
+class Background(Fill):
+    """Slide background: solid color plus an optional cover image."""
+
+    image: str | None = None
+    fit: Literal["cover", "contain", "stretch"] = "contain"
+
+
 class Stroke(IRModel):
     color: str = "#000000"
     width: float = Field(default=1, ge=0)
@@ -101,7 +108,7 @@ class SlideIR(IRModel):
     id: str
     width: float = Field(default=13.333, gt=0)
     height: float = Field(default=7.5, gt=0)
-    background: Fill = Field(default_factory=lambda: Fill(color="#FFFFFF"))
+    background: Background = Field(default_factory=lambda: Background(color="#FFFFFF"))
     elements: list[SlideElement] = Field(default_factory=list)
     notes: str | None = None
     metadata: dict[str, object] = Field(default_factory=dict)

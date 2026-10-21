@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .agent.service import recover_stale_runs
 from .api.routes import router
 from .config import get_settings
 from .db import Base, engine
@@ -15,6 +16,8 @@ async def lifespan(_: FastAPI):
     settings = get_settings()
     if settings.auto_create_tables:
         Base.metadata.create_all(bind=engine)
+    # 进程重启后，旧的 queued/running 任务不会再被 BackgroundTasks 执行。
+    recover_stale_runs(settings)
     yield
 
 

@@ -1,6 +1,10 @@
 export type Frame = { x: number; y: number; w: number; h: number };
 
 export type Fill = { color: string; transparency?: number };
+export type Background = Fill & {
+  image?: string | null;
+  fit?: 'cover' | 'contain' | 'stretch';
+};
 export type Stroke = { color: string; width?: number };
 export type TextStyle = {
   font_family?: string;
@@ -53,7 +57,7 @@ export type SlideIR = {
   id: string;
   width: number;
   height: number;
-  background: Fill;
+  background: Background;
   elements: SlideElement[];
   notes?: string | null;
   metadata?: Record<string, unknown>;
@@ -69,7 +73,14 @@ export type DeckIR = {
 };
 
 export type Project = { id: string; name: string; status: string };
-export type Deck = { id: string; project_id: string; title: string; status: string; ir: DeckIR };
+export type Deck = {
+  id: string;
+  project_id: string;
+  title: string;
+  status: string;
+  ir: DeckIR;
+  pptx_path?: string | null;
+};
 export type Job = {
   id: string;
   deck_id: string;

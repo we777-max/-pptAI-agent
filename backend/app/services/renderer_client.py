@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 
 from ..config import Settings
+from ..render.pptx import render_deck_to_pptx
 from ..slide_ir import DeckIR
 
 
@@ -21,6 +22,8 @@ class RendererClient:
         self.settings = settings
 
     def render(self, deck: DeckIR, job_id: str) -> RenderResult:
+        if self.settings.renderer_url.startswith(("local://", "pptx://")):
+            return self._render_local(deck, job_id)
         if self.settings.renderer_url.startswith("stub://"):
             return self._render_stub(deck, job_id)
         payload = {"job_id": job_id, "deck": deck.model_dump(mode="json")}
@@ -29,6 +32,12 @@ class RendererClient:
             response.raise_for_status()
             data = response.json()
         return RenderResult(output_path=data["output_path"], slide_count=data.get("slide_count", len(deck.slides)))
+
+    def _render_local(self, deck: DeckIR, job_id: str) -> RenderResult:
+        output_dir = Path(self.settings.output_dir)
+        output_path = output_dir / f"{job_id}.pptx"
+        slide_count = render_deck_to_pptx(deck, output_path)
+        return RenderResult(output_path=str(output_path), slide_count=slide_count)
 
     def _render_stub(self, deck: DeckIR, job_id: str) -> RenderResult:
         output_dir = Path(self.settings.output_dir)

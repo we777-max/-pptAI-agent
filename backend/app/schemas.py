@@ -53,6 +53,8 @@ class AgentSessionRead(BaseModel):
 
 
 class AgentAttachment(BaseModel):
+    # 上传接口返回的附件 id；老客户端仍可以只传文件名。
+    id: str | None = Field(default=None, max_length=36)
     name: str = Field(min_length=1, max_length=255)
     size: int = Field(default=0, ge=0)
     content_type: str = Field(default="application/octet-stream", max_length=160)
@@ -61,6 +63,8 @@ class AgentAttachment(BaseModel):
 class AgentMessageCreate(BaseModel):
     content: str = Field(default="", max_length=12000)
     attachments: list[AgentAttachment] = Field(default_factory=list, max_length=10)
+    # 指定后只改写这一页；为空表示整份演示文稿重新生成。
+    target_slide_id: str | None = Field(default=None, max_length=64)
 
 
 class AgentMessageRead(BaseModel):
@@ -70,6 +74,7 @@ class AgentMessageRead(BaseModel):
     role: str
     content: str
     attachments: list[dict] = Field(default_factory=list)
+    target_slide_id: str | None = None
     created_at: datetime | None = None
 
 
@@ -79,9 +84,20 @@ class AgentRunRead(BaseModel):
     session_id: str
     deck_id: str
     status: str
+    mode: str = "apply"
     current_step: str | None = None
     error: str | None = None
+    plan_json: dict | None = None
+    cancel_requested: bool = False
     created_at: datetime | None = None
+
+
+class AttachmentRead(BaseModel):
+    id: str
+    name: str
+    size: int
+    content_type: str
+    preview: str | None = None
 
 
 class AgentEventRead(BaseModel):

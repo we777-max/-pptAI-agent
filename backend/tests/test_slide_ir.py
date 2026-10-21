@@ -21,6 +21,25 @@ def test_slide_ir_accepts_mixed_elements_and_exports_schema():
     assert "properties" in DeckIR.model_json_schema()
 
 
+def test_slide_ir_accepts_background_image():
+    deck = DeckIR.model_validate(
+        {
+            "deck_id": "demo",
+            "title": "Demo",
+            "slides": [
+                {
+                    "id": "s1",
+                    "background": {"color": "#101828", "image": "data:image/png;base64,AAAA", "fit": "contain"},
+                }
+            ],
+        }
+    )
+    background = deck.slides[0].background
+    assert background.image == "data:image/png;base64,AAAA"
+    assert background.fit == "contain"
+    assert deck.model_dump(mode="json")["slides"][0]["background"]["image"].startswith("data:image/png")
+
+
 def test_slide_ir_rejects_invalid_color():
     try:
         DeckIR.model_validate(

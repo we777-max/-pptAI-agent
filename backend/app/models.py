@@ -1,7 +1,16 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -76,6 +85,8 @@ class AgentMessage(Base):
     role: Mapped[str] = mapped_column(String(24), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     attachments: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # 仅对用户消息有意义：限定这次 Agent 只改写指定页；为空表示整份演示文稿。
+    target_slide_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     session: Mapped[AgentSession] = relationship(back_populates="messages")
 
@@ -87,8 +98,15 @@ class AgentRun(Base):
     session_id: Mapped[str] = mapped_column(ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
     deck_id: Mapped[str] = mapped_column(ForeignKey("decks.id", ondelete="CASCADE"), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
+    # plan: 先产出方案，等待用户确认；apply: 直接生成/修改并渲染。
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="apply")
     current_step: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 方案阶段保存模型返回的语义大纲，确认后再由布局引擎转成 Deck IR。
+    plan_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 心跳用于识别进程重启或任务卡死；cancel_requested 由前端取消按钮写入，任务在阶段边界检查。
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     session: Mapped[AgentSession] = relationship(back_populates="runs")
@@ -107,4 +125,18 @@ class AgentEvent(Base):
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     run: Mapped[AgentRun] = relationship(back_populates="events")
+
+
+class Attachment(Base):
+    """Uploaded file plus its extracted text, used as agent context."""
+
+    __tablename__ = "attachments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(160), nullable=False, default="application/octet-stream")
+    size: Mapped[int] = mapped_column(nullable=False, default=0)
+    storage_path: Mapped[str] = mapped_column(Text, nullable=False)
+    parsed_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
