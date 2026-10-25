@@ -183,7 +183,7 @@ export function ResourceHub({ section, onSelectTemplate }: { section: ResourceSe
       {error && <div className="resource-error">{error}</div>}
 
       {section === 'skills' && tab === 'catalog' && <div className="skill-recommender external-skill-hint">
-        <div><strong>想用外部技能？</strong><span>把 SKILL.md 放进项目根目录 <code>.agents/skills/技能名/</code> 或用户目录 <code>~/.codex/skills/</code>，后端会自动发现并注册；也可以点右边导入文件立即创建。</span></div>
+        <div><strong>想用外部技能？</strong><span>点右边「导入 SKILL.md」从你自己的电脑选择文件即可创建（无需服务器权限）。也可以把文件放到服务器的 <code>/opt/deckly/.agents/skills/技能名/</code> 目录并重启后端，后端会自动发现注册。</span></div>
         <label className="skill-import-button">导入 SKILL.md<input type="file" accept=".md,text/markdown" onChange={(event) => void handleSkillFileImport(event)} /></label>
       </div>}
       {section === 'skills' && tab === 'catalog' && <div className="skill-recommender">
