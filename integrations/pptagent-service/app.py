@@ -201,12 +201,12 @@ async def _extract_layouts(
         browser = await playwright.chromium.launch(
             headless=True,
             executable_path=executable,
-            # 低内存服务器调优：单进程模式省 100-200MB，V8 堆上限防止渲染大页时失控
+            # 低内存服务器调优：禁用扩展/后台网络，V8 堆上限防止渲染大页时失控。
+            # 注意：不要加 --single-process，Playwright 与单进程模式不兼容（启动即崩溃）。
             args=[
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--single-process",
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--mute-audio",
