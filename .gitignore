@@ -20,8 +20,12 @@ dist/
 
 # 运行时产物：SQLite 数据库、渲染输出与素材缓存
 backend/ppt_agent.db
+backend/ppt_agent.db-*
 backend/data/*
 !backend/data/.gitkeep
+
+# 部署临时包
+/*.tar.gz
 
 # 本地工具与会话目录
 .cache/

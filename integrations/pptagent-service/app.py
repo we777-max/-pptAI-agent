@@ -201,7 +201,17 @@ async def _extract_layouts(
         browser = await playwright.chromium.launch(
             headless=True,
             executable_path=executable,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            # 低内存服务器调优：单进程模式省 100-200MB，V8 堆上限防止渲染大页时失控
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--single-process",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--mute-audio",
+                "--js-flags=--max-old-space-size=256",
+            ],
         )
         page = await browser.new_page(viewport={"width": width, "height": height})
         try:
