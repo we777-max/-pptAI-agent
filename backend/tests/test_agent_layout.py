@@ -1,4 +1,10 @@
-from app.agent.layout import ACCENT, DARK_BG, DeckOutline, build_deck
+from app.agent.layout import (
+    ACCENT,
+    DARK_BG,
+    DeckOutline,
+    apply_visual_specs,
+    build_deck,
+)
 from app.agent.provider import (
     AgentProviderError,
     AgentRequest,
@@ -8,6 +14,7 @@ from app.agent.provider import (
     get_agent_provider,
 )
 from app.config import Settings
+from app.content_ir import VisualSpec
 from app.slide_ir import DeckIR
 
 
@@ -82,6 +89,34 @@ def test_build_deck_produces_valid_ir_with_templates():
     # 每个元素都必须落在画布内，DeckIR 的 model_validator 已在这里实际执行。
     DeckIR.model_validate(deck.model_dump(mode="json"))
     assert any(element.type == "shape" and element.fill and element.fill.color == ACCENT for element in deck.slides[0].elements)
+
+
+def test_visual_specs_materialize_theme_and_composition_in_fallback():
+    base = build_deck(sample_outline(), empty_deck(), generated_by="deepseek")
+    specs = [
+        VisualSpec(
+            slide_id=slide.id,
+            template="cover" if index == 0 else "two_column",
+            theme="oriental_classic",
+            composition="minimal_statement" if index == 0 else "split_focus",
+            visual_motif="宋式留白、朱砂印记与错位层级",
+        )
+        for index, slide in enumerate(base.slides)
+    ]
+
+    styled = apply_visual_specs(base, specs)
+
+    assert styled.theme["name"] == "oriental_classic"
+    assert styled.slides[1].background.color == "#F5EBD7"
+    assert styled.slides[1].metadata["composition"] == "split_focus"
+    assert any("visual-panel" in element.id for element in styled.slides[1].elements)
+    assert any(
+        element.type == "text"
+        and element.id.endswith("-title")
+        and element.style.color == "#2C241C"
+        for element in styled.slides[1].elements
+    )
+    DeckIR.model_validate(styled.model_dump(mode="json"))
 
 
 def test_build_deck_replaces_only_the_target_slide():

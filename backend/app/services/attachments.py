@@ -21,9 +21,18 @@ ALLOWED_EXTENSIONS = {
     ".pdf",
     ".docx",
     ".pptx",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
 }
 
 _TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".json"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def is_image_path(path: Path) -> bool:
+    return path.suffix.lower() in IMAGE_EXTENSIONS
 
 
 def sanitize_filename(name: str) -> str:

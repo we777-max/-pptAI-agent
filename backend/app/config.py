@@ -21,13 +21,54 @@ class Settings(BaseSettings):
     agent_run_timeout_seconds: int = 300
     agent_sse_heartbeat_seconds: int = 15
     agent_history_messages: int = 12
+    # 多 Agent 编排边界。single 保留兼容开关；multi 为默认业务流程。
+    agent_architecture: Literal["single", "multi"] = "multi"
+    agent_max_parallel_writers: int = 3
+    agent_max_parallel_designers: int = 2
+    agent_review_max_rounds: int = 1
+    agent_task_max_attempts: int = 2
+    agent_workflow_max_tasks: int = 72
+    agent_task_token_reserve: int = 128
+    agent_run_token_budget: int = 30000
+    agent_task_timeout_seconds: int = 90
+
+    # PPTAgent 创意排版引擎。off 完全禁用；auto 异常时回退到内置布局；
+    # required 用于验收环境，外部服务失败会让本次任务失败。
+    pptagent_mode: Literal["off", "auto", "required"] = "auto"
+    pptagent_service_url: str = "http://127.0.0.1:8091"
+    pptagent_timeout_seconds: float = 180.0
+    pptagent_build_artifact: bool = False
 
     # 附件：单文件大小、提取文本上限。文本会注入提示词，必须截断以控制 token 成本。
     attachment_max_bytes: int = 10 * 1024 * 1024
     attachment_max_text_chars: int = 20000
 
+    # 自动配图：为 image_text 页检索素材。PEXELS_API_KEY 留空时用 Openverse（免 Key）。
+    image_library_enabled: bool = True
+    pexels_api_key: str | None = None
+    image_library_timeout_seconds: float = 15.0
+    image_library_max_images: int = 6
+    # 图片上传后才触发 Vision Intake；使用与文本模型兼容的视觉模型端点。
+    agent_vision_enabled: bool = True
+    agent_vision_model: str | None = None
+    agent_vision_max_images: int = 5
+
+    # 本地 RAG / 长期记忆。检索使用可解释的词法相关度，不依赖外部向量数据库。
+    rag_top_k: int = 6
+    rag_chunk_chars: int = 800
+    rag_chunk_overlap: int = 120
+    memory_top_k: int = 5
+    # MCP 仅支持显式注册、启用的 HTTP JSON-RPC 服务。生产环境建议关闭私网地址。
+    mcp_timeout_seconds: float = 15.0
+    mcp_allow_private_networks: bool = True
+
     # auto: 优先 MiniMax，其次 DeepSeek，最后本地演示；也可显式指定单个 provider。
     agent_provider: Literal["auto", "minimax", "deepseek", "mock"] = "auto"
+
+    # 导出 PPTX 的电影感预设：页面转场 + 自动换片 + 展台循环（写进 OOXML，PowerPoint 直接生效）。
+    pptx_transition: Literal["off", "fade", "push", "wipe"] = "fade"
+    pptx_auto_advance_seconds: int = 5
+    pptx_loop_show: bool = True
 
     # MiniMax（OpenAI 兼容接口）
     minimax_api_key: str | None = None
@@ -47,6 +88,9 @@ class Settings(BaseSettings):
     deepseek_max_slides: int = 10
     deepseek_max_tokens: int = 8192
 
+    # 逗号分隔的跨域来源；留空时使用本地开发默认值，部署到服务器时填真实域名。
+    cors_origins: str = ""
+
     # 同时加载 backend/.env 和当前工作目录的 .env；后者优先，系统环境变量优先级最高。
     model_config = SettingsConfigDict(
         env_file=(BACKEND_DIR / ".env", ".env"),
@@ -58,4 +102,3 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
-

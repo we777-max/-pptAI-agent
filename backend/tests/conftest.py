@@ -35,4 +35,5 @@ def test_settings(tmp_path):
         renderer_url="local://renderer",
         output_dir=str(tmp_path),
         auto_create_tables=False,
+        pptagent_mode="off",
     )

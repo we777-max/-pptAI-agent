@@ -29,6 +29,7 @@ from ..slide_ir import (
 logger = logging.getLogger(__name__)
 
 IMAGE_TIMEOUT_SECONDS = 20.0
+PPTX_NATIVE_IMAGE_FORMATS = {"BMP", "GIF", "JPEG", "PNG", "TIFF", "WMF"}
 
 _SHAPE_TYPES = {
     "rect": MSO_SHAPE.RECTANGLE,
@@ -73,6 +74,11 @@ def render_deck_to_pptx(deck: DeckIR, output_path: Path) -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     presentation.save(output_path)
+    # 电影感预设：转场 + 自动换片 + 展台循环，写进导出的 PPTX。
+    from ..config import get_settings
+    from .cinematic import apply_cinematic_settings
+
+    apply_cinematic_settings(output_path, get_settings())
     return len(deck.slides)
 
 
@@ -220,6 +226,12 @@ def _load_image(src: str) -> tuple[io.BytesIO, int, int]:
 
     with Image.open(io.BytesIO(raw)) as image:
         width, height = image.size
+        # python-pptx 不能嵌入 WebP（浏览器画布却能正常显示）。
+        # 统一在渲染边界转成 PNG，保留 alpha，避免上传的 WebP 在最后一步悄悄丢失。
+        if (image.format or "").upper() not in PPTX_NATIVE_IMAGE_FORMATS:
+            converted = io.BytesIO()
+            image.convert("RGBA" if "A" in image.getbands() else "RGB").save(converted, format="PNG")
+            raw = converted.getvalue()
     if width <= 0 or height <= 0:
         raise ValueError("image has invalid dimensions")
     return io.BytesIO(raw), width, height

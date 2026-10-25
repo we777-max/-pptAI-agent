@@ -1,0 +1,21 @@
+services:
+  pptagent:
+    build:
+      context: .
+      dockerfile: integrations/pptagent-service/Dockerfile
+      args:
+        PPTAGENT_REPOSITORY: https://github.com/icip-cas/PPTAgent.git
+        PPTAGENT_REF: main
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - ./backend/data/pptagent:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
