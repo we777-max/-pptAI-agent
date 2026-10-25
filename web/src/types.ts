@@ -80,6 +80,8 @@ export type Deck = {
   status: string;
   ir: DeckIR;
   pptx_path?: string | null;
+  version?: number;
+  created_at?: string | null;
 };
 export type Job = {
   id: string;

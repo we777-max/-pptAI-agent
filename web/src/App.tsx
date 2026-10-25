@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent } from 'react';
-import type { DeckIR, Frame, Job, ShapeElement, SlideElement, SlideIR, TextElement } from './types';
-import type { ImageElement } from './types';
-import { confirmAgentRun, createAgentSession, createDeck, createProject, deckDownloadUrl, generateDeck, sendAgentMessage, streamAgentEvents, updateDeck, uploadAttachment, waitForJob } from './api';
-import type { AgentEvent, AgentPlan } from './api';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent } from 'react';
+import type { DeckIR, Job, SlideElement, SlideIR } from './types';
+import { confirmAgentRun, createAgentSession, createDeck, createProject, deckDownloadUrl, deleteDeck, generateDeck, getDeck, getProjectHistory, importAttachmentToKnowledge, listAgentMessages, listDeckAgentSessions, listDeckVersions, listSkills, listTemplates, restoreDeckVersion, sendAgentMessage, streamAgentEvents, updateDeck, uploadAttachment, waitForJob } from './api';
+import type { AgentEvent, AgentPlan, AgentSkill, AgentStreamStatus, DeckVersionInfo, StyleTemplate } from './api';
+import { ResourceHub, type ResourceSection } from './ResourceHub';
 
 const PROJECT_STORAGE_KEY = 'ppt-agent-project-id';
 const DECK_STORAGE_KEY = 'ppt-agent-local-deck';
 const SERVER_PROJECT_STORAGE_KEY = 'ppt-agent-server-project-id';
 const HISTORY_STORAGE_KEY = 'ppt-agent-history';
+const ACTIVE_SERVER_DECK_STORAGE_KEY = 'ppt-agent-active-server-deck-id';
+const ACTIVE_AGENT_SESSION_STORAGE_KEY = 'ppt-agent-active-agent-session-id';
+const ACTIVE_HISTORY_ENTRY_STORAGE_KEY = 'ppt-agent-active-history-entry-id';
 
 // 播放视图沿用编辑画布的 830px 基准宽度，元素字号与位置无需重新换算。
 const PRESENT_BASE_WIDTH = 830;
@@ -17,7 +20,111 @@ type AgentMessage = { role: 'user' | 'agent'; text: string };
 type AgentAttachment = { id?: string; name: string; size: number; type: string; uploading?: boolean };
 type AgentScope = 'slide' | 'deck';
 type PendingPlan = { runId: string; plan: AgentPlan; after: number; status: 'pending' | 'generating' };
-type HistoryEntry = { id: string; title: string; deck: DeckIR; savedAt: string };
+type HistoryEntry = {
+  id: string;
+  title: string;
+  deck: DeckIR;
+  savedAt: string;
+  messages?: AgentMessage[];
+  serverDeckId?: string;
+  serverProjectId?: string;
+  agentSessionId?: string;
+};
+type AgentTrace = { label: string; detail: string; elapsedMs?: number; tone?: 'warning' | 'success' };
+type MentionItem = { kind: 'template' | 'skill'; label: string; template?: StyleTemplate; skill?: AgentSkill };
+type MentionState = { start: number; caret: number; query: string; index: number } | null;
+
+// 输入框 @ 引用候选：先按 @ 后的词过滤模板和技能，再拼成一张扁平菜单供键盘导航。
+type RegionHint = { x: number; y: number; w: number; h: number };
+type RegionRect = { x: number; y: number; w: number; h: number };
+
+function detectMention(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const match = before.match(/@([^\s@]{0,24})$/);
+  if (!match) return null;
+  return { start: caret - match[1].length - 1, query: match[1] };
+}
+
+function PaletteStrip({ palette }: { palette: Record<string, string> }) {
+  const colors = [palette.background, palette.accent, palette.secondary, palette.surface, palette.ink];
+  return <span className="palette-strip">{colors.filter(Boolean).map((color, index) => <i key={index} style={{ background: color }} />)}</span>;
+}
+
+function SkillPicker({ skills, value, onChange, disabled, autoLabel }: { skills: AgentSkill[]; value: string; onChange: (value: string) => void; disabled?: boolean; autoLabel: string }) {
+  const [open, setOpen] = useState(false);
+  const selected = skills.find((item) => item.name === value) ?? null;
+  return (
+    <div className="skill-picker-menu">
+      <button type="button" className="picker-button" disabled={disabled} onClick={() => setOpen((current) => !current)} aria-expanded={open} title={value === 'auto' ? autoLabel : selected?.description ?? value}>
+        <span>◇ 技能</span>
+        <strong>{value === 'auto' ? autoLabel : selected?.description?.slice(0, 14) ?? value}</strong>
+        <span className="picker-caret">⌄</span>
+      </button>
+      {open && <>
+        <div className="picker-backdrop" onClick={() => setOpen(false)} />
+        <div className="picker-pop" role="listbox" aria-label="选择技能">
+          <button type="button" role="option" aria-selected={value === 'auto'} className={value === 'auto' ? 'active' : ''} onClick={() => { onChange('auto'); setOpen(false); }}>
+            <strong>自动选择</strong>
+            <small>由 Agent 根据本次需求自动匹配技能</small>
+          </button>
+          {skills.map((skill) => (
+            <button type="button" key={skill.id} role="option" aria-selected={value === skill.name} className={value === skill.name ? 'active' : ''} onClick={() => { onChange(skill.name); setOpen(false); }}>
+              <strong>{skill.description || skill.name}</strong>
+              <small>{skill.name}{skill.when_to_use ? ` · ${skill.when_to_use}` : ''}</small>
+            </button>
+          ))}
+        </div>
+      </>}
+    </div>
+  );
+}
+
+function MentionMenu({ items, activeIndex, onPick }: { items: MentionItem[]; activeIndex: number; onPick: (item: MentionItem) => void }) {
+  if (items.length === 0) return null;
+  let previousKind = '';
+  return (
+    <div className="mention-menu" role="listbox" aria-label="@引用候选">
+      {items.map((item, index) => {
+        const groupLabel = item.kind === 'template' ? '模板' : '技能';
+        const showGroup = item.kind !== previousKind;
+        previousKind = item.kind;
+        return (
+          <div key={`${item.kind}-${item.label}`}>
+            {showGroup && <div className="mention-group">{groupLabel}</div>}
+            <button
+              type="button"
+              role="option"
+              aria-selected={activeIndex === index}
+              className={`mention-item ${activeIndex === index ? 'active' : ''}`}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onPick(item)}
+            >
+              {item.kind === 'template' && item.template
+                ? <>
+                  <PaletteStrip palette={item.template.palette} />
+                  <span className="mention-text"><strong>{item.template.name}</strong><small>{item.template.description}</small></span>
+                </>
+                : <span className="mention-text"><strong>{item.skill?.description || item.label}</strong><small>{item.skill?.when_to_use || item.label}</small></span>}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const AGENT_ROLE_LABELS: Record<string, string> = {
+  vision_intake: '图片理解 Agent',
+  supervisor: '任务编排 Agent',
+  planner: '方案策划 Agent',
+  slide_writer: '页面撰写 Agent',
+  visual_director: '视觉设计 Agent',
+  reviewer: '内容审校 Agent',
+};
+
+function elapsedLabel(milliseconds: number): string {
+  return milliseconds < 1000 ? `${Math.max(0.1, milliseconds / 1000).toFixed(1)} 秒` : `${(milliseconds / 1000).toFixed(1)} 秒`;
+}
 
 function AgentPlanCard({ plan, status, busy, onConfirm }: { plan: AgentPlan; status: 'pending' | 'generating'; busy: boolean; onConfirm: () => void }) {
   return (
@@ -164,8 +271,19 @@ function loadHistory(): HistoryEntry[] {
   }
 }
 
+function upsertHistory(items: HistoryEntry[], entry: HistoryEntry): HistoryEntry[] {
+  return [
+    entry,
+    ...items.filter((item) => item.id !== entry.id && (!entry.serverDeckId || item.serverDeckId !== entry.serverDeckId)),
+  ].slice(0, 12);
+}
+
 function deckHasElements(deck: DeckIR): boolean {
-  return deck.slides.some((item) => item.elements.length > 0);
+  return deck.slides.some((item) => item.elements.length > 0 || Boolean(item.background.image));
+}
+
+function isHighFidelityDeck(deck: DeckIR): boolean {
+  return deck.metadata?.delivery_mode === 'high_fidelity';
 }
 
 function localProjectId(): string {
@@ -184,47 +302,6 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-const MAX_STORED_IMAGE_BYTES = 1.2 * 1024 * 1024;
-
-type ImageAsset = { src: string; width: number; height: number };
-
-// localStorage 只有几 MB，插入的图片先按最大边长缩放再存，避免配额溢出。
-function readImageFile(file: File, maxDimension: number): Promise<ImageAsset> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('图片读取失败'));
-    reader.onload = () => {
-      const src = typeof reader.result === 'string' ? reader.result : '';
-      if (!src) {
-        reject(new Error('图片读取失败'));
-        return;
-      }
-      const image = new Image();
-      image.onerror = () => reject(new Error('图片格式不支持'));
-      image.onload = () => {
-        const scale = Math.min(1, maxDimension / Math.max(image.width, image.height));
-        if (scale >= 1 && file.size <= MAX_STORED_IMAGE_BYTES) {
-          resolve({ src, width: image.width, height: image.height });
-          return;
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(image.width * scale));
-        canvas.height = Math.max(1, Math.round(image.height * scale));
-        const context = canvas.getContext('2d');
-        if (!context) {
-          resolve({ src, width: image.width, height: image.height });
-          return;
-        }
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        const keepAlpha = ['image/png', 'image/webp', 'image/svg+xml'].includes(file.type);
-        resolve({ src: canvas.toDataURL(keepAlpha ? 'image/png' : 'image/jpeg', 0.85), width: canvas.width, height: canvas.height });
-      };
-      image.src = src;
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 function backgroundStyle(background: SlideIR['background']): CSSProperties {
@@ -267,17 +344,17 @@ function elementStyle(element: SlideElement, slide: SlideIR): CSSProperties {
   };
 }
 
-function renderElement(element: SlideElement, slide: SlideIR, selected: boolean, onPointerDown: (event: PointerEvent<HTMLDivElement>, element: SlideElement) => void) {
+function renderElement(element: SlideElement, slide: SlideIR, entranceDelay?: number) {
   const baseStyle = elementStyle(element, slide);
-  const className = `canvas-element ${selected ? 'is-selected' : ''}`;
+  const entranceClass = entranceDelay !== undefined ? ' present-entrance' : '';
+  const entranceStyle = entranceDelay !== undefined ? { animationDelay: `${entranceDelay}ms` } : undefined;
   if (element.type === 'text') {
     const style = element.style ?? {};
     return (
       <div
         key={element.id}
-        className={`${className} text-element`}
-        style={{ ...baseStyle, color: style.color ?? '#111827', textAlign: style.align ?? 'left', fontWeight: style.bold ? 700 : 400, fontStyle: style.italic ? 'italic' : 'normal', fontSize: `${Math.max(11, (style.font_size ?? 24) * 0.66)}px`, fontFamily: style.font_family ?? 'Aptos' }}
-        onPointerDown={(event) => onPointerDown(event, element)}
+        className={`canvas-element text-element${entranceClass}`}
+        style={{ ...baseStyle, ...entranceStyle, color: style.color ?? '#111827', textAlign: style.align ?? 'left', fontWeight: style.bold ? 700 : 400, fontStyle: style.italic ? 'italic' : 'normal', fontSize: `${Math.max(11, (style.font_size ?? 24) * 0.66)}px`, fontFamily: style.font_family ?? 'Aptos' }}
       >
         {element.text}
       </div>
@@ -294,57 +371,83 @@ function renderElement(element: SlideElement, slide: SlideIR, selected: boolean,
       borderRadius: element.shape === 'ellipse' ? '50%' : element.shape === 'roundRect' ? '16px' : '4px',
     };
     if (element.shape === 'line') shapeStyle.borderTop = `${Math.max(1, stroke?.width ?? 2)}px solid ${stroke?.color ?? '#94A3B8'}`;
-    return <div key={element.id} className={`${className} shape-element`} style={shapeStyle} onPointerDown={(event) => onPointerDown(event, element)} />;
+    return <div key={element.id} className={`canvas-element shape-element${entranceClass}`} style={{ ...shapeStyle, ...entranceStyle }} />;
   }
   return (
-    <div key={element.id} className={`${className} image-element`} style={baseStyle} onPointerDown={(event) => onPointerDown(event, element)}>
+    <div key={element.id} className={`canvas-element image-element${entranceClass}`} style={{ ...baseStyle, ...entranceStyle }}>
       <img src={element.src} alt="" draggable={false} style={{ objectFit: element.fit === 'stretch' ? 'fill' : element.fit ?? 'contain' }} />
     </div>
-  );
-}
-
-function NumberField({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
-  return (
-    <label className="field compact-field">
-      <span>{label}</span>
-      <input type="number" step="0.1" value={Number(value.toFixed(2))} onChange={(event) => onChange(Number(event.target.value))} />
-    </label>
   );
 }
 
 function App() {
   const [deck, setDeck] = useState<DeckIR>(() => loadDeck());
   const [workspaceMode, setWorkspaceMode] = useState<'start' | 'editor'>(() => deckHasElements(loadDeck()) ? 'editor' : 'start');
+  const [resourceSection, setResourceSection] = useState<ResourceSection | null>(null);
   const [projectId, setProjectId] = useState<string>(() => localProjectId());
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const [selectedSlideId, setSelectedSlideId] = useState('slide-1');
-  const [selectedElementId, setSelectedElementId] = useState<string | null>('title');
-  const [propertiesOpen, setPropertiesOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<'properties' | 'agent'>('properties');
   const [presenting, setPresenting] = useState(false);
   const [presentIndex, setPresentIndex] = useState(0);
   const [presentScale, setPresentScale] = useState(1);
+  const [autoPlay, setAutoPlay] = useState(false);
+  const [autoPlaySeconds, setAutoPlaySeconds] = useState(5);
+  const [bgmName, setBgmName] = useState('');
+  const [bgmPlaying, setBgmPlaying] = useState(false);
   const [zoom, setZoom] = useState(72);
   const [agentPrompt, setAgentPrompt] = useState('');
   const [agentAttachment, setAgentAttachment] = useState<AgentAttachment | null>(null);
   const [agentScope, setAgentScope] = useState<AgentScope>('deck');
+  const [availableSkills, setAvailableSkills] = useState<AgentSkill[]>([]);
+  const [templates, setTemplates] = useState<StyleTemplate[]>([]);
+  const [selectedSkillName, setSelectedSkillName] = useState('auto');
+  const [selectedTemplate, setSelectedTemplate] = useState<string | null>(null);
+  const [mention, setMention] = useState<MentionState>(null);
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([
     { role: 'agent', text: '你好，我是你的 PPT Agent。告诉我想修改哪一页或哪个元素。' },
   ]);
   const [agentBusy, setAgentBusy] = useState(false);
+  const [agentElapsedMs, setAgentElapsedMs] = useState(0);
+  const [agentConnection, setAgentConnection] = useState<AgentStreamStatus['state']>('disconnected');
+  const [agentActivity, setAgentActivity] = useState('等待任务');
+  const [agentTrace, setAgentTrace] = useState<AgentTrace[]>([]);
+  const [streamingReply, setStreamingReply] = useState<string | null>(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [versions, setVersions] = useState<DeckVersionInfo[]>([]);
+  const [selectMode, setSelectMode] = useState(false);
+  const [regionRect, setRegionRect] = useState<RegionRect | null>(null);
+  const [regionHint, setRegionHint] = useState<RegionHint | null>(null);
   const [pendingPlan, setPendingPlan] = useState<PendingPlan | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [generating, setGenerating] = useState(false);
   const [message, setMessage] = useState('本地编辑模式 · 自动保存');
   const agentRunRef = useRef(0);
-  const dragRef = useRef<{ id: string; startX: number; startY: number; frame: Frame } | null>(null);
+  const agentStartedAtRef = useRef<number | null>(null);
+  const agentTaskStartedAtRef = useRef<Record<string, number>>({});
   const stageRef = useRef<HTMLDivElement>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
-  const backgroundInputRef = useRef<HTMLInputElement>(null);
   const agentAttachmentInputRef = useRef<HTMLInputElement>(null);
-  const replaceImageTargetRef = useRef<string | null>(null);
-  const serverDeckIdRef = useRef<string | null>(null);
-  const agentSessionIdRef = useRef<string | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const regionStartRef = useRef<{ x: number; y: number } | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const bgmInputRef = useRef<HTMLInputElement>(null);
+  const serverDeckIdRef = useRef<string | null>(window.localStorage.getItem(ACTIVE_SERVER_DECK_STORAGE_KEY));
+  const agentSessionIdRef = useRef<string | null>(window.localStorage.getItem(ACTIVE_AGENT_SESSION_STORAGE_KEY));
+  const historyEntryIdRef = useRef(window.localStorage.getItem(ACTIVE_HISTORY_ENTRY_STORAGE_KEY) ?? deck.deck_id);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([listSkills(), listTemplates().catch(() => [])])
+      .then(([skills, templateRows]) => {
+        if (cancelled) return;
+        setAvailableSkills(skills.filter((skill) => {
+          const metadata = skill.input_schema_json?.['x-skill'] as Record<string, unknown> | undefined;
+          return skill.enabled && metadata?.user_invocable !== false;
+        }));
+        setTemplates(templateRows);
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     try {
@@ -355,13 +458,147 @@ function App() {
   }, [deck]);
 
   useEffect(() => {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, 12)));
+    // localStorage may be small when decks contain embedded images. Keep as many
+    // recent snapshots as fit; the server-backed project history remains canonical.
+    for (let count = Math.min(12, history.length); count >= 1; count -= 1) {
+      try {
+        window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, count)));
+        return;
+      } catch {
+        // Retry with fewer snapshots instead of losing the complete history write.
+      }
+    }
   }, [history]);
 
+  useEffect(() => {
+    const serverProjectId = window.localStorage.getItem(SERVER_PROJECT_STORAGE_KEY);
+    if (!serverProjectId) return;
+    let cancelled = false;
+    void getProjectHistory(serverProjectId)
+      .then((decks) => {
+        if (cancelled) return;
+        setProjectId(serverProjectId);
+        setHistory((items) => decks.reduce((merged, item) => {
+          const existing = merged.find((entry) => entry.serverDeckId === item.id || entry.deck.deck_id === item.id);
+          const entry: HistoryEntry = {
+            id: existing?.id ?? `server-${item.id}`,
+            title: item.title || '未命名演示文稿',
+            deck: existing?.deck ?? item.ir,
+            savedAt: existing?.savedAt ?? item.created_at ?? new Date().toISOString(),
+            messages: existing?.messages,
+            serverDeckId: item.id,
+            serverProjectId,
+            agentSessionId: existing?.agentSessionId,
+          };
+          return upsertHistory(merged, entry);
+        }, items));
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    const hasConversation = agentMessages.some((item) => item.role === 'user');
+    if (!deckHasElements(deck) && !hasConversation) return;
+    const timer = window.setTimeout(() => {
+      const entry: HistoryEntry = {
+        id: historyEntryIdRef.current,
+        title: deck.title || '未命名演示文稿',
+        deck,
+        savedAt: new Date().toISOString(),
+        messages: agentMessages,
+        serverDeckId: serverDeckIdRef.current ?? undefined,
+        serverProjectId: window.localStorage.getItem(SERVER_PROJECT_STORAGE_KEY) ?? undefined,
+        agentSessionId: agentSessionIdRef.current ?? undefined,
+      };
+      setHistory((items) => upsertHistory(items, entry));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [deck, agentMessages]);
+
   const slide = useMemo(() => deck.slides.find((item) => item.id === selectedSlideId) ?? deck.slides[0], [deck.slides, selectedSlideId]);
-  const selectedElement = slide?.elements.find((item) => item.id === selectedElementId) ?? null;
   const presentationSlide = deck.slides[presentIndex] ?? deck.slides[0];
-  const agentSubmitDisabled = (!agentPrompt.trim() && !agentAttachment) || agentBusy || Boolean(agentAttachment?.uploading);
+  const highFidelityMode = isHighFidelityDeck(deck);
+  const selectedTemplateMeta = templates.find((item) => item.id === selectedTemplate) ?? null;
+  // 文件没有获得服务端 attachment id 时，绝不能只把文件名发给 Agent：那会让用户以为图片已被理解，实际后端并没有图片字节。
+  const agentSubmitDisabled = (!agentPrompt.trim() && !agentAttachment)
+    || agentBusy
+    || Boolean(agentAttachment?.uploading)
+    || Boolean(agentAttachment && !agentAttachment.id);
+
+  const mentionItems = useMemo<MentionItem[]>(() => {
+    if (!mention) return [];
+    const query = mention.query.trim().toLowerCase();
+    const matches = (text: string) => !query || text.toLowerCase().includes(query);
+    const templateItems: MentionItem[] = templates
+      .filter((item) => matches(`${item.name} ${item.description} ${item.id}`))
+      .slice(0, 6)
+      .map((item) => ({ kind: 'template', label: item.name, template: item }));
+    const skillItems: MentionItem[] = availableSkills
+      .filter((item) => matches(`${item.name} ${item.description} ${item.when_to_use ?? ''}`))
+      .slice(0, 6)
+      .map((item) => ({ kind: 'skill', label: item.name, skill: item }));
+    return [...templateItems, ...skillItems];
+  }, [mention, templates, availableSkills]);
+
+  function appendTrace(entry: AgentTrace) {
+    setAgentTrace((items) => [...items, entry].slice(-12));
+  }
+
+  function handleComposerChange(event: ChangeEvent<HTMLTextAreaElement>) {
+    const text = event.target.value;
+    setAgentPrompt(text);
+    const caret = event.target.selectionStart ?? text.length;
+    const detected = detectMention(text, caret);
+    setMention(detected ? { ...detected, caret, index: 0 } : null);
+  }
+
+  function applyMention(item: MentionItem) {
+    if (!mention) return;
+    const before = agentPrompt.slice(0, mention.start);
+    const after = agentPrompt.slice(mention.caret);
+    const replacement = `@${item.label} `;
+    setAgentPrompt(`${before}${replacement}${after}`);
+    if (item.kind === 'template' && item.template) setSelectedTemplate(item.template.id);
+    if (item.kind === 'skill') setSelectedSkillName(item.skill?.name ?? 'auto');
+    setMention(null);
+    const caret = before.length + replacement.length;
+    window.setTimeout(() => composerTextareaRef.current?.setSelectionRange(caret, caret), 0);
+  }
+
+  function handleAgentComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (mention && mentionItems.length > 0) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        setMention((current) => current
+          ? { ...current, index: (current.index + delta + mentionItems.length) % mentionItems.length }
+          : current);
+        return;
+      }
+      if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        applyMention(mentionItems[mention.index] ?? mentionItems[0]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMention(null);
+        return;
+      }
+    }
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
+
+  useEffect(() => {
+    if (!agentBusy || agentStartedAtRef.current === null) return;
+    const updateElapsed = () => setAgentElapsedMs(Date.now() - (agentStartedAtRef.current ?? Date.now()));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 250);
+    return () => window.clearInterval(timer);
+  }, [agentBusy]);
 
   useEffect(() => {
     if (!presenting) return;
@@ -382,8 +619,48 @@ function App() {
     if (!presenting) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = previousOverflow; };
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      bgmAudioRef.current?.pause();
+      setBgmPlaying(false);
+    };
   }, [presenting]);
+
+  useEffect(() => {
+    if (!presenting || !autoPlay || deck.slides.length === 0) return;
+    const timer = window.setInterval(() => {
+      setPresentIndex((index) => (index + 1) % deck.slides.length);
+    }, Math.max(2, autoPlaySeconds) * 1000);
+    return () => window.clearInterval(timer);
+  }, [presenting, autoPlay, autoPlaySeconds, deck.slides.length]);
+
+  function handleBgmFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    bgmAudioRef.current?.pause();
+    const audio = new Audio(URL.createObjectURL(file));
+    audio.loop = true;
+    audio.volume = 0.6;
+    bgmAudioRef.current = audio;
+    setBgmName(file.name);
+    void audio.play().then(() => setBgmPlaying(true)).catch(() => setBgmPlaying(false));
+  }
+
+  function toggleBgm() {
+    const audio = bgmAudioRef.current;
+    if (!audio) {
+      bgmInputRef.current?.click();
+      return;
+    }
+    if (audio.paused) {
+      void audio.play().then(() => setBgmPlaying(true)).catch(() => undefined);
+      setBgmPlaying(true);
+    } else {
+      audio.pause();
+      setBgmPlaying(false);
+    }
+  }
 
   useEffect(() => {
     if (!presenting) return;
@@ -415,75 +692,8 @@ function App() {
     return () => window.removeEventListener('keydown', handlePresentationKey);
   }, [presenting, deck.slides.length]);
 
-  useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (presenting) return;
-      const target = event.target;
-      if (target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable || target.closest('.slide-card'))) return;
-      if (event.key === 'Escape') {
-        setSelectedElementId(null);
-        return;
-      }
-      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedElementId) {
-        event.preventDefault();
-        deleteElement(selectedElementId);
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [presenting, selectedElementId, slide.id]);
-
   function updateDeckTitle(title: string) {
     setDeck((current) => ({ ...current, title }));
-  }
-
-  function updateSlide(patch: Partial<SlideIR>) {
-    setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === slide.id ? { ...item, ...patch } : item) }));
-  }
-
-  function updateElement(id: string, updater: (element: SlideElement) => SlideElement) {
-    setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === slide.id ? { ...item, elements: item.elements.map((element) => element.id === id ? updater(element) : element) } : item) }));
-  }
-
-  function addText() {
-    const element: TextElement = { type: 'text', id: `text-${Date.now()}`, frame: { x: 1.2, y: 3, w: 5.5, h: 0.7 }, text: '双击编辑这段文字', style: { font_size: 18, color: '#334155' }, z_index: 4 };
-    updateSlide({ elements: [...slide.elements, element] });
-    setSelectedElementId(element.id);
-    setPropertiesOpen(true);
-    setRightTab('properties');
-  }
-
-  function addShape() {
-    const element: ShapeElement = { type: 'shape', id: `shape-${Date.now()}`, shape: 'roundRect', frame: { x: 6.8, y: 3.2, w: 3.5, h: 1.6 }, fill: { color: '#EEF2FF' }, stroke: { color: '#C7D2FE', width: 1 }, z_index: 1 };
-    updateSlide({ elements: [...slide.elements, element] });
-    setSelectedElementId(element.id);
-    setPropertiesOpen(true);
-    setRightTab('properties');
-  }
-
-  function deleteElement(id: string) {
-    setDeck((current) => ({
-      ...current,
-      slides: current.slides.map((item) => item.id === slide.id ? { ...item, elements: item.elements.filter((element) => element.id !== id) } : item),
-    }));
-    setSelectedElementId(null);
-    setMessage('已删除元素（不可撤销）');
-  }
-
-  function deleteSlide(slideId: string) {
-    if (deck.slides.length <= 1) {
-      setMessage('至少保留一个页面');
-      return;
-    }
-    const index = deck.slides.findIndex((item) => item.id === slideId);
-    const remaining = deck.slides.filter((item) => item.id !== slideId);
-    setDeck((current) => ({ ...current, slides: current.slides.filter((item) => item.id !== slideId) }));
-    if (slideId === selectedSlideId) {
-      const next = remaining[Math.min(Math.max(index, 0), remaining.length - 1)];
-      setSelectedSlideId(next.id);
-      setSelectedElementId(next.elements[0]?.id ?? null);
-    }
-    setMessage('已删除页面');
   }
 
   function startPresentation() {
@@ -492,228 +702,258 @@ function App() {
     setPresenting(true);
   }
 
-  function chooseImage(targetId: string | null = null) {
-    replaceImageTargetRef.current = targetId;
-    imageInputRef.current?.click();
-  }
-
   async function handleAgentAttachmentChange(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
+    const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name);
     setAgentAttachment({ name: file.name, size: file.size, type: file.type, uploading: true });
-    setMessage(`正在上传并解析附件：${file.name}`);
+    setMessage(isImage ? `正在上传图片素材：${file.name}` : `正在上传并解析附件：${file.name}`);
     try {
       const uploaded = await uploadAttachment(file);
       // 用户可能在上传过程中移除了附件；只有仍处于上传中的同一文件才落库。
       setAgentAttachment((current) => current?.uploading && current.name === file.name
         ? { id: uploaded.id, name: uploaded.name, size: uploaded.size, type: uploaded.content_type, uploading: false }
         : current);
-      setMessage(uploaded.preview ? `附件已解析：${uploaded.name}` : `附件已上传，但未提取到文本：${uploaded.name}`);
+      setMessage(isImage
+        ? `图片已上传：${uploaded.name}；提交需求后将由图片理解 Agent 判断用途`
+        : uploaded.preview ? `附件已解析：${uploaded.name}` : `附件已上传，但未提取到文本：${uploaded.name}`);
     } catch (error) {
-      // 后端不可用时仍保留文件名，提交流程会走本地演示模式。
-      setAgentAttachment((current) => current?.uploading && current.name === file.name
-        ? { name: file.name, size: file.size, type: file.type, uploading: false }
-        : current);
-      setMessage(error instanceof Error ? `附件上传失败：${error.message}` : '附件上传失败');
+      // 不保留“只有文件名”的伪附件；否则后端无法读取文件，却会让用户误以为图片已经交给了 Agent。
+      setAgentAttachment((current) => current?.uploading && current.name === file.name ? null : current);
+      setMessage(error instanceof Error
+        ? `附件上传失败，图片尚未发送给 Agent：${error.message}`
+        : '附件上传失败，图片尚未发送给 Agent；请恢复后端后重新上传');
     }
   }
 
-  function handleImageFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setMessage('请选择图片文件');
-      return;
+  const isImageAttachment = (item: AgentAttachment) => item.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(item.name);
+
+  async function importAttachmentToKnowledgeBase() {
+    const attachment = agentAttachment;
+    if (!attachment?.id || isImageAttachment(attachment)) return;
+    try {
+      const doc = await importAttachmentToKnowledge(attachment.id);
+      setMessage(`已存入参考资料：《${doc.title}》，创作时会自动检索引用`);
+    } catch (error) {
+      setMessage(error instanceof Error ? `存入参考资料失败：${error.message}` : '存入参考资料失败');
     }
-    const targetId = replaceImageTargetRef.current;
-    replaceImageTargetRef.current = null;
-    void readImageFile(file, 1600)
-      .then((asset) => {
-        if (targetId) {
-          updateElement(targetId, (element) => element.type === 'image' ? { ...element, src: asset.src } : element);
-          setMessage('图片已替换并保存到本地');
-          return;
-        }
-        // 按原图比例给一个居中的初始框，避免固定 4.8×2.8 导致图片被压缩或留白。
-        const ratio = asset.width / Math.max(1, asset.height);
-        let width = 6;
-        let height = width / ratio;
-        if (height > 4) {
-          height = 4;
-          width = height * ratio;
-        }
-        const element: ImageElement = {
-          type: 'image',
-          id: `image-${Date.now()}`,
-          frame: { x: (slide.width - width) / 2, y: (slide.height - height) / 2, w: width, h: height },
-          src: asset.src,
-          fit: 'contain',
-          z_index: 3,
-        };
-        updateSlide({ elements: [...slide.elements, element] });
-        setSelectedElementId(element.id);
-        setPropertiesOpen(true);
-        setRightTab('properties');
-        setMessage('图片已插入画布');
-      })
-      .catch((error) => setMessage(error instanceof Error ? error.message : '图片读取失败'));
   }
 
-  function chooseBackgroundImage() {
-    backgroundInputRef.current?.click();
-  }
-
-  function handleBackgroundFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setMessage('请选择图片文件');
-      return;
-    }
-    void readImageFile(file, 1920)
-      .then((asset) => {
-        updateSlide({ background: { ...slide.background, image: asset.src, fit: slide.background.fit ?? 'contain' } });
-        setPropertiesOpen(true);
-        setRightTab('properties');
-        setMessage('页面背景已更新 · 可在下方切换完整显示或铺满裁切');
-      })
-      .catch((error) => setMessage(error instanceof Error ? error.message : '背景图读取失败'));
-  }
-
-  function removeBackgroundImage() {
-    updateSlide({ background: { ...slide.background, image: undefined } });
-    setMessage('已移除背景图');
-  }
-
-  function addSlide() {
-    const next: SlideIR = { id: `slide-${Date.now()}`, width: 13.333, height: 7.5, background: { color: '#FFFFFF' }, elements: [] };
-    setDeck((current) => ({ ...current, slides: [...current.slides, next] }));
-    setSelectedSlideId(next.id);
-    setSelectedElementId(null);
-  }
-
-  function startDrag(event: PointerEvent<HTMLDivElement>, element: SlideElement) {
-    event.stopPropagation();
-    setSelectedElementId(element.id);
-    setPropertiesOpen(true);
-    setRightTab('properties');
-    dragRef.current = { id: element.id, startX: event.clientX, startY: event.clientY, frame: { ...element.frame } };
+  function startRegionSelect(event: PointerEvent<HTMLDivElement>) {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    event.preventDefault();
+    regionStartRef.current = { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height };
+    setRegionRect({ x: 0, y: 0, w: 0, h: 0 });
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function moveDrag(event: PointerEvent<HTMLDivElement>) {
-    if (!dragRef.current || !stageRef.current) return;
-    const drag = dragRef.current;
-    const stageRect = stageRef.current.getBoundingClientRect();
-    const deltaX = ((event.clientX - drag.startX) / stageRect.width) * slide.width;
-    const deltaY = ((event.clientY - drag.startY) / stageRect.height) * slide.height;
-    updateElement(drag.id, (element) => ({ ...element, frame: { ...element.frame, x: clamp(drag.frame.x + deltaX, 0, slide.width - drag.frame.w), y: clamp(drag.frame.y + deltaY, 0, slide.height - drag.frame.h) } }));
-  }
-
-  function endDrag() {
-    dragRef.current = null;
-  }
-
-  function scaleSelected(factor: number) {
-    if (!selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
-    const nextW = clamp(selectedElement.frame.w * factor, 0.25, slide.width);
-    const nextH = clamp(selectedElement.frame.h * factor, 0.25, slide.height);
-    const nextX = clamp(selectedElement.frame.x - (nextW - selectedElement.frame.w) / 2, 0, slide.width - nextW);
-    const nextY = clamp(selectedElement.frame.y - (nextH - selectedElement.frame.h) / 2, 0, slide.height - nextH);
-    updateElement(selectedElement.id, (element) => ({ ...element, frame: { x: nextX, y: nextY, w: nextW, h: nextH } }));
-  }
-
-  function flipSelected(axis: 'x' | 'y') {
-    if (!selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
-    updateElement(selectedElement.id, (element) => {
-      if (element.type === 'image' || element.type === 'shape') {
-        return axis === 'x' ? { ...element, flipX: !element.flipX } : { ...element, flipY: !element.flipY };
-      }
-      return element;
+  function moveRegionSelect(event: PointerEvent<HTMLDivElement>) {
+    if (!regionStartRef.current || !stageRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    const cx = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    const cy = clamp((event.clientY - rect.top) / rect.height, 0, 1);
+    const start = regionStartRef.current;
+    setRegionRect({
+      x: Math.min(start.x, cx),
+      y: Math.min(start.y, cy),
+      w: Math.abs(cx - start.x),
+      h: Math.abs(cy - start.y),
     });
   }
 
-  function rotateSelected(degrees: number) {
-    if (!selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
-    updateElement(selectedElement.id, (element) => {
-      if (element.type === 'image' || element.type === 'shape') {
-        const current = element.rotation ?? 0;
-        return { ...element, rotation: (current + degrees + 360) % 360 };
-      }
-      return element;
-    });
-  }
-
-  function exportDesign() {
-    if (generating) return;
-    setGenerating(true);
-    const blob = new Blob([JSON.stringify(deck, null, 2)], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${deck.title || 'deck'}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-    setJob({ id: `local-${Date.now()}`, deck_id: deck.deck_id, status: 'completed', current_step: 'local_export' });
-    setMessage('设计稿已下载 · 修改已保存在本地');
-    setGenerating(false);
-  }
-
-  async function saveCurrentDeck() {
-    if (!serverDeckIdRef.current) {
-      setMessage('修改已保存在本地画布');
+  function endRegionSelect() {
+    regionStartRef.current = null;
+    if (!regionRect || regionRect.w < 0.02 || regionRect.h < 0.02) {
+      // 框太小视为误触，不生成区域指令。
+      setRegionRect(null);
+      setSelectMode(false);
       return;
     }
+    setRegionHint({
+      x: Math.round(regionRect.x * slide.width * 1000) / 1000,
+      y: Math.round(regionRect.y * slide.height * 1000) / 1000,
+      w: Math.round(regionRect.w * slide.width * 1000) / 1000,
+      h: Math.round(regionRect.h * slide.height * 1000) / 1000,
+    });
+    setRegionRect(null);
+    setSelectMode(false);
+    setMessage('已圈选区域 · 在右侧描述要如何修改这块内容');
+  }
+
+  function archiveCurrentSnapshot() {
+    const hasConversation = agentMessages.some((item) => item.role === 'user');
+    if (!deckHasElements(deck) && !hasConversation) return;
+    const archived: HistoryEntry = {
+      id: historyEntryIdRef.current,
+      title: deck.title || '未命名演示文稿',
+      deck,
+      savedAt: new Date().toISOString(),
+      messages: agentMessages,
+      serverDeckId: serverDeckIdRef.current ?? undefined,
+      serverProjectId: window.localStorage.getItem(SERVER_PROJECT_STORAGE_KEY) ?? undefined,
+      agentSessionId: agentSessionIdRef.current ?? undefined,
+    };
+    setHistory((items) => upsertHistory(items, archived));
+  }
+
+  async function syncCurrentDeckBeforeSwitch() {
+    const serverDeckId = serverDeckIdRef.current;
+    if (!serverDeckId) return;
     try {
-      await updateDeck(serverDeckIdRef.current, { title: deck.title, ir: deck });
-      setMessage('已同步到后端项目');
+      await updateDeck(serverDeckId, { title: deck.title, ir: deck });
     } catch {
-      setMessage('后端暂不可用 · 修改仍已保存在本地');
+      // The local history snapshot above remains available when the backend is down.
     }
   }
 
-  function newPresentation() {
+  async function newPresentation(options: { skipArchive?: boolean } = {}) {
+    setResourceSection(null);
     agentRunRef.current += 1;
-    if (serverDeckIdRef.current) {
-      void updateDeck(serverDeckIdRef.current, { title: deck.title, ir: deck }).catch(() => undefined);
-    }
-    if (deckHasElements(deck)) {
-      const archived: HistoryEntry = { id: deck.deck_id, title: deck.title || '未命名演示文稿', deck, savedAt: new Date().toISOString() };
-      setHistory((items) => [archived, ...items.filter((item) => item.id !== archived.id)].slice(0, 12));
-    }
+    if (!options.skipArchive) archiveCurrentSnapshot();
+    await syncCurrentDeckBeforeSwitch();
     const freshDeck = makeBlankDeck();
-    setDeck({ ...freshDeck, deck_id: `deck-${Date.now()}` });
+    historyEntryIdRef.current = freshDeck.deck_id;
+    window.localStorage.setItem(ACTIVE_HISTORY_ENTRY_STORAGE_KEY, freshDeck.deck_id);
+    window.localStorage.removeItem(ACTIVE_SERVER_DECK_STORAGE_KEY);
+    window.localStorage.removeItem(ACTIVE_AGENT_SESSION_STORAGE_KEY);
+    setDeck(freshDeck);
     setWorkspaceMode('start');
     setSelectedSlideId('slide-1');
-    setSelectedElementId(null);
     setJob(null);
     setAgentBusy(false);
     setPendingPlan(null);
     setAgentPrompt('');
     setAgentAttachment(null);
     setAgentScope('deck');
+    setSelectedTemplate(null);
+    setMention(null);
     setAgentMessages([{ role: 'agent', text: '新的空白画布已准备好。告诉我你想生成什么。' }]);
     setMessage('空白画布已准备好 · 等待 Agent');
     serverDeckIdRef.current = null;
     agentSessionIdRef.current = null;
   }
 
-  function restoreHistory(entry: HistoryEntry) {
+  function openVersions() {
+    const deckId = serverDeckIdRef.current;
+    if (!deckId) {
+      setMessage('本地画布还没有服务端版本记录，AI 生成后会自动创建');
+      return;
+    }
+    setVersionsOpen(true);
+    setVersions([]);
+    void listDeckVersions(deckId)
+      .then((rows) => setVersions(rows))
+      .catch((error) => setMessage(error instanceof Error ? `版本加载失败：${error.message}` : '版本加载失败'));
+  }
+
+  async function restoreVersion(entry: DeckVersionInfo) {
+    const deckId = serverDeckIdRef.current;
+    if (!deckId) return;
+    if (!window.confirm(`恢复到 v${entry.version}（${entry.label}）？当前内容会先自动存为新版本，可随时再恢复回来。`)) return;
+    try {
+      const restored = await restoreDeckVersion(deckId, entry.version);
+      setDeck(restored.ir);
+      setVersionsOpen(false);
+      setMessage(`已恢复到 v${entry.version}，当前内容已存为 v${restored.version}`);
+    } catch (error) {
+      setMessage(error instanceof Error ? `版本恢复失败：${error.message}` : '版本恢复失败');
+    }
+  }
+
+  async function deleteHistoryEntry(entry: HistoryEntry) {
+    const isCurrent = entry.id === historyEntryIdRef.current;
+    const confirmed = window.confirm(
+      `删除「${entry.title}」？服务端的对话记录、生成版本和 PPT 文件会一并删除，且不可恢复。`,
+    );
+    if (!confirmed) return;
+    if (entry.serverDeckId) {
+      try {
+        await deleteDeck(entry.serverDeckId);
+      } catch (error) {
+        // 服务端可能早已不存在（重装/换库）；此时仍然清理本地记录。
+        setMessage(error instanceof Error ? `服务端删除失败，仅移除本地记录：${error.message}` : '服务端删除失败，仅移除本地记录');
+      }
+    }
+    setHistory((items) => items.filter((item) => item.id !== entry.id));
+    if (isCurrent) {
+      // 删除的是当前打开的项目：回到新建状态，跳过归档以免已删条目被写回历史。
+      await newPresentation({ skipArchive: true });
+      return;
+    }
+    setMessage(`已删除历史项目：${entry.title}`);
+  }
+
+  async function restoreHistory(entry: HistoryEntry) {
+    if (entry.id === historyEntryIdRef.current) {
+      setMessage(`当前已打开：${entry.title}`);
+      return;
+    }
+    setResourceSection(null);
     agentRunRef.current += 1;
+    const switchId = agentRunRef.current;
+    archiveCurrentSnapshot();
+    await syncCurrentDeckBeforeSwitch();
+    historyEntryIdRef.current = entry.id;
+    serverDeckIdRef.current = entry.serverDeckId ?? null;
+    agentSessionIdRef.current = entry.agentSessionId ?? null;
+    window.localStorage.setItem(ACTIVE_HISTORY_ENTRY_STORAGE_KEY, entry.id);
+    if (entry.serverDeckId) window.localStorage.setItem(ACTIVE_SERVER_DECK_STORAGE_KEY, entry.serverDeckId);
+    else window.localStorage.removeItem(ACTIVE_SERVER_DECK_STORAGE_KEY);
+    if (entry.agentSessionId) window.localStorage.setItem(ACTIVE_AGENT_SESSION_STORAGE_KEY, entry.agentSessionId);
+    else window.localStorage.removeItem(ACTIVE_AGENT_SESSION_STORAGE_KEY);
     setDeck(entry.deck);
     setWorkspaceMode('editor');
     setSelectedSlideId(entry.deck.slides[0]?.id ?? 'slide-1');
-    setSelectedElementId(entry.deck.slides[0]?.elements[0]?.id ?? null);
     setJob(null);
     setPendingPlan(null);
     setAgentScope('slide');
+    setAgentBusy(false);
+    setAgentPrompt('');
+    setAgentAttachment(null);
+    setSelectedTemplate(null);
+    setMention(null);
+    setAgentMessages(entry.messages?.length ? entry.messages : [
+      { role: 'agent', text: '已恢复这份演示文稿。你可以继续上次的修改。' },
+    ]);
     setMessage(`已恢复历史项目：${entry.title}`);
-    serverDeckIdRef.current = null;
-    agentSessionIdRef.current = null;
+
+    if (!entry.serverDeckId) return;
+    try {
+      const [fresh, sessions] = await Promise.all([
+        getDeck(entry.serverDeckId),
+        listDeckAgentSessions(entry.serverDeckId),
+      ]);
+      if (agentRunRef.current !== switchId) return;
+      setDeck(fresh.ir);
+      setSelectedSlideId(fresh.ir.slides[0]?.id ?? 'slide-1');
+      const latestSession = sessions[0];
+      if (latestSession) {
+        agentSessionIdRef.current = latestSession.id;
+        window.localStorage.setItem(ACTIVE_AGENT_SESSION_STORAGE_KEY, latestSession.id);
+        const persisted = await listAgentMessages(latestSession.id);
+        if (agentRunRef.current !== switchId) return;
+        const restoredMessages: AgentMessage[] = persisted.map((item) => ({
+          role: item.role === 'user' ? 'user' : 'agent',
+          text: item.content,
+        }));
+        if (restoredMessages.length) setAgentMessages(restoredMessages);
+      }
+      setHistory((items) => upsertHistory(items, {
+        ...entry,
+        title: fresh.title,
+        deck: fresh.ir,
+        savedAt: new Date().toISOString(),
+        serverDeckId: fresh.id,
+        agentSessionId: latestSession?.id,
+      }));
+    } catch {
+      if (agentRunRef.current === switchId) {
+        setMessage(`已从本地记录恢复：${entry.title} · 后端暂不可用`);
+      }
+    }
   }
 
   async function ensureServerDeck(): Promise<{ projectId: string; deckId: string }> {
@@ -727,6 +967,7 @@ function App() {
     if (!serverDeckIdRef.current) {
       const created = await createDeck(serverProjectId, deck.title || '未命名演示文稿', deck);
       serverDeckIdRef.current = created.id;
+      window.localStorage.setItem(ACTIVE_SERVER_DECK_STORAGE_KEY, created.id);
       setDeck(created.ir);
     } else {
       await updateDeck(serverDeckIdRef.current, { title: deck.title, ir: deck });
@@ -739,22 +980,24 @@ function App() {
   async function exportPptx() {
     if (generating) return;
     setGenerating(true);
-    setMessage('正在渲染当前画布为 PPTX…');
+    setMessage(highFidelityMode ? '正在下载 PPTAgent 高保真 PPTX…' : '正在渲染当前画布为 PPTX…');
     try {
       const { deckId } = await ensureServerDeck();
-      const queued = await generateDeck(deckId);
-      const completed = await waitForJob(queued.id);
-      if (completed.status !== 'completed') {
-        throw new Error(completed.error || 'PPTX 渲染失败');
+      if (!highFidelityMode) {
+        const queued = await generateDeck(deckId);
+        const completed = await waitForJob(queued.id);
+        if (completed.status !== 'completed') {
+          throw new Error(completed.error || 'PPTX 渲染失败');
+        }
+        setJob(completed);
       }
-      setJob(completed);
       const link = document.createElement('a');
       link.href = deckDownloadUrl(deckId);
       link.download = `${deck.title || 'presentation'}.pptx`;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setMessage('PPTX 已生成，可在浏览器下载中查看');
+      setMessage(highFidelityMode ? '高保真 PPTX 已下载' : 'PPTX 已生成，可在浏览器下载中查看');
     } catch (error) {
       setMessage(error instanceof Error ? `PPTX 导出失败：${error.message}` : 'PPTX 导出失败');
     } finally {
@@ -772,21 +1015,100 @@ function App() {
     if (agentRunRef.current !== generationId) return;
     if (event.event_type === 'run.progress') {
       const progress = typeof event.payload.message === 'string' ? event.payload.message : 'Agent 正在处理…';
-      setAgentMessages((messages) => messages.length && messages[messages.length - 1].role === 'agent' ? [...messages.slice(0, -1), { role: 'agent', text: progress }] : [...messages, { role: 'agent', text: progress }]);
+      setAgentActivity(progress);
+      appendTrace({ label: '进度', detail: progress });
       setMessage(progress);
+    }
+    if (event.event_type === 'agent.task_started') {
+      const taskId = typeof event.payload.task_id === 'string' ? event.payload.task_id : '';
+      const role = typeof event.payload.agent_type === 'string' ? event.payload.agent_type : 'agent';
+      const attempt = Number(event.payload.attempt ?? 1);
+      if (taskId) agentTaskStartedAtRef.current[taskId] = Date.now();
+      const label = AGENT_ROLE_LABELS[role] ?? role;
+      setAgentActivity(`${label}正在处理`);
+      appendTrace({ label, detail: `开始处理${attempt > 1 ? `（第 ${attempt} 次尝试）` : ''}` });
+    }
+    if (event.event_type === 'agent.task_completed') {
+      const taskId = typeof event.payload.task_id === 'string' ? event.payload.task_id : '';
+      const role = typeof event.payload.agent_type === 'string' ? event.payload.agent_type : 'agent';
+      const latency = Number(event.payload.latency_ms ?? (taskId ? Date.now() - (agentTaskStartedAtRef.current[taskId] ?? Date.now()) : 0));
+      const label = AGENT_ROLE_LABELS[role] ?? role;
+      setAgentActivity(`${label}已完成`);
+      appendTrace({ label, detail: '已完成', elapsedMs: latency, tone: 'success' });
+    }
+    if (event.event_type === 'agent.task_failed') {
+      const role = typeof event.payload.agent_type === 'string' ? event.payload.agent_type : 'agent';
+      const detail = typeof event.payload.error === 'string' ? event.payload.error : '未知错误';
+      const label = AGENT_ROLE_LABELS[role] ?? role;
+      setAgentActivity(`${label}需要重试或降级`);
+      appendTrace({ label, detail, tone: 'warning' });
+    }
+    if (event.event_type === 'rag.retrieved') {
+      const count = Number(event.payload.count ?? 0);
+      const citations = Array.isArray(event.payload.citations) ? event.payload.citations : [];
+      appendTrace({ label: '知识检索', detail: `找到 ${count} 条相关资料${citations.length ? `：${citations.map((item) => String(item.title ?? '')).filter(Boolean).slice(0, 3).join('、')}` : ''}`, tone: 'success' });
+    }
+    if (event.event_type === 'memory.retrieved') {
+      appendTrace({ label: '长期记忆', detail: `召回 ${Number(event.payload.count ?? 0)} 条项目偏好`, tone: 'success' });
+    }
+    if (event.event_type === 'skill.available') {
+      const selected = Array.isArray(event.payload.selected) ? event.payload.selected : [];
+      appendTrace({ label: '技能路由', detail: selected.length ? `本轮使用：${selected.slice(0, 4).join('、')}` : '未选择额外技能' });
+    }
+    if (event.event_type === 'image.analysis_ready') {
+      const images = Array.isArray(event.payload.images) ? event.payload.images : [];
+      const summaries = images.map((image) => {
+        const kind = typeof image.asset_type === 'string' ? image.asset_type : 'unknown';
+        const intent = typeof image.intent === 'string' ? image.intent : 'unknown';
+        const summary = typeof image.summary === 'string' ? image.summary : '';
+        const confirmation = image.needs_confirmation ? '，请确认用途' : '';
+        return `图片识别：${kind} / ${intent}${summary ? ` — ${summary}` : ''}${confirmation}`;
+      });
+      if (summaries.length) {
+        summaries.forEach((summary) => appendTrace({ label: '图片理解', detail: summary }));
+        setAgentActivity('图片素材已理解');
+        setMessage('图片用途已分析');
+      }
+    }
+    if (event.event_type === 'brand.applied') {
+      const overrides = event.payload.overrides ?? {};
+      const parts: string[] = [];
+      if (overrides.accent) parts.push(`主色 ${overrides.accent}`);
+      if (overrides.secondary) parts.push(`辅色 ${overrides.secondary}`);
+      if (overrides.display) parts.push(`字体 ${overrides.display}`);
+      if (parts.length) {
+        appendTrace({ label: '品牌规范', detail: `已应用：${parts.join(' · ')}`, tone: 'success' });
+      }
+    }
+    if (event.event_type === 'images.sourced') {
+      const count = Number(event.payload.count ?? 0);
+      const skipped = Number(event.payload.skipped ?? 0);
+      appendTrace({
+        label: '自动配图',
+        detail: count > 0 ? `已为 ${count} 页插入素材图片${skipped ? `，${skipped} 页未找到合适的图` : ''}` : '未找到合适的图片素材，已跳过',
+        tone: count > 0 ? 'success' : 'warning',
+      });
     }
     if (event.event_type === 'plan.proposed') {
       const plan = event.payload.plan as AgentPlan | undefined;
       if (plan && Array.isArray(plan.slides) && plan.slides.length > 0) {
         setPendingPlan({ runId, plan, after: event.sequence, status: 'pending' });
         setWorkspaceMode('editor');
-        setRightTab('agent');
-        setPropertiesOpen(true);
-        setAgentMessages((messages) => messages.length && messages[messages.length - 1].role === 'agent'
-          ? [...messages.slice(0, -1), { role: 'agent', text: '方案已生成，请先确认，再生成 PPT。' }]
-          : [...messages, { role: 'agent', text: '方案已生成，请先确认，再生成 PPT。' }]);
+        setAgentMessages((messages) => [...messages, { role: 'agent', text: '方案已生成，请先确认，再生成 PPT。' }]);
         setMessage('方案已生成 · 等待确认');
       }
+    }
+    if (event.event_type === 'chat.delta') {
+      const text = typeof event.payload.text === 'string' ? event.payload.text : '';
+      if (text) setStreamingReply((current) => (current ?? '') + text);
+    }
+    if (event.event_type === 'chat.completed') {
+      const reply = typeof event.payload.reply === 'string' ? event.payload.reply : '我已理解你的问题。';
+      setStreamingReply(null);
+      setAgentMessages((messages) => [...messages, { role: 'agent', text: reply }]);
+      setAgentActivity('已回答，画布未修改');
+      appendTrace({ label: '对话', detail: '已完成', tone: 'success' });
+      setMessage('已回答 · 画布未修改');
     }
     if (event.event_type === 'deck.ir_updated' && event.payload.ir) {
       const updatedDeck = event.payload.ir as DeckIR;
@@ -799,11 +1121,20 @@ function App() {
       setWorkspaceMode('editor');
       if (nextSlide) {
         setSelectedSlideId(nextSlide.id);
-        setSelectedElementId(nextSlide.elements[0]?.id ?? null);
       }
     }
     if (event.event_type === 'run.failed') {
       throw new Error(String(event.payload.error || 'Agent 运行失败'));
+    }
+  }
+
+  function handleAgentStreamStatus(status: AgentStreamStatus) {
+    setAgentConnection(status.state);
+    if (status.state === 'reconnecting') {
+      const seconds = ((status.delayMs ?? 0) / 1000).toFixed(1);
+      setAgentActivity('连接暂时中断，正在恢复');
+      appendTrace({ label: '连接恢复', detail: `第 ${status.attempt} 次尝试，约 ${seconds} 秒后续连`, tone: 'warning' });
+      setMessage('Agent 连接中断，正在续连…');
     }
   }
 
@@ -813,16 +1144,22 @@ function App() {
     const generationId = agentRunRef.current + 1;
     let appliedIr = false;
     agentRunRef.current = generationId;
+    agentStartedAtRef.current = Date.now();
+    setAgentElapsedMs(0);
+    setAgentConnection('connecting');
+    setAgentActivity('正在建立实时连接');
+    setAgentTrace([]);
+    agentTaskStartedAtRef.current = {};
     setPendingPlan({ ...plan, status: 'generating' });
     setAgentBusy(true);
     setMessage('正在按方案生成 PPT…');
-    setAgentMessages((messages) => [...messages, { role: 'agent', text: '方案已确认，正在排布页面并渲染 PPT…' }]);
+    appendTrace({ label: '执行', detail: '方案已确认，开始排版与渲染' });
     try {
       const run = await confirmAgentRun(plan.runId);
       const completed = await streamAgentEvents(
         run.id,
         (event) => handleAgentEvent(event, generationId, run.id, null, () => { appliedIr = true; }),
-        { after: plan.after },
+        { after: plan.after, onStatus: handleAgentStreamStatus },
       );
       if (agentRunRef.current !== generationId) return;
       if (completed.status === 'completed') {
@@ -841,7 +1178,10 @@ function App() {
       setAgentMessages((messages) => [...messages, { role: 'agent', text: `按方案生成失败：${detail}。可以重试，或继续描述修改。` }]);
       setMessage('方案生成失败 · 可重试');
     } finally {
-      if (agentRunRef.current === generationId) setAgentBusy(false);
+      if (agentRunRef.current === generationId) {
+        setAgentBusy(false);
+        setAgentConnection('disconnected');
+      }
     }
   }
 
@@ -853,24 +1193,43 @@ function App() {
     const wasCreating = workspaceMode === 'start';
     const requestText = prompt || '请根据这个附件生成一份演示文稿';
     const targetSlideId = !wasCreating && agentScope === 'slide' ? slide.id : null;
+    const selectedSkillNames = selectedSkillName === 'auto' ? [] : [selectedSkillName];
     const scopeLabel = wasCreating ? '' : targetSlideId ? '（仅当前页）' : '（整份）';
-    const userMessage = `${requestText}${scopeLabel}${attachment ? `\n📎 ${attachment.name}` : ''}`;
+    // 范围不能只展示在聊天气泡里；后端和模型也必须收到同一份明确指令。
+    const requestForAgent = !wasCreating && !targetSlideId
+      ? `${requestText}\n编辑范围：整份演示文稿。`
+      : requestText;
+    const userMessage = `${requestText}${scopeLabel}${selectedTemplateMeta ? `\n🎨 模板：${selectedTemplateMeta.name}` : ''}${selectedSkillNames.length ? `\n◇ 技能：${selectedSkillNames.join('、')}` : ''}${attachment ? `\n📎 ${attachment.name}` : ''}`;
     const runId = agentRunRef.current + 1;
     let appliedIr = false;
+    let serverRunStarted = false;
     agentRunRef.current = runId;
+    agentStartedAtRef.current = Date.now();
+    setAgentElapsedMs(0);
+    setAgentConnection('connecting');
+    setAgentActivity('正在建立实时连接');
+    setAgentTrace([]);
+    agentTaskStartedAtRef.current = {};
     setPendingPlan(null);
-    setRightTab('agent');
-    setPropertiesOpen(true);
+    setMention(null);
+    setStreamingReply(null);
     if (wasCreating) {
       // 首次对话立即进入画布：先展示空白画布，方案生成后再在右侧确认。
       setWorkspaceMode('editor');
       setSelectedSlideId(deck.slides[0]?.id ?? 'slide-1');
-      setSelectedElementId(null);
     }
     setAgentBusy(true);
-    setAgentMessages((messages) => [...messages, { role: 'user', text: userMessage }, { role: 'agent', text: attachment ? `正在读取附件「${attachment.name}」并整理${wasCreating ? '方案' : targetSlideId ? '当前页修改' : '整份演示文稿'}…` : `正在分析需求并整理${wasCreating ? '方案' : targetSlideId ? '当前页修改' : '整份演示文稿'}…` }]);
+    const attachmentIsImage = Boolean(attachment && (attachment.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(attachment.name)));
+    setAgentMessages((messages) => [...messages, { role: 'user', text: userMessage }]);
+    appendTrace({
+      label: attachment ? (attachmentIsImage ? '图片素材' : '附件') : '需求理解',
+      detail: attachment
+        ? `已接收「${attachment.name}」，正在${attachmentIsImage ? '理解图片用途' : '读取内容'}`
+        : `正在判断这是${wasCreating ? '创作方案' : '对话还是 PPT 修改'}请求`,
+    });
     setAgentPrompt('');
     setAgentAttachment(null);
+    setRegionHint(null);
     setMessage(wasCreating ? 'Agent 正在整理方案…' : 'Agent 正在生成画布内容…');
 
     try {
@@ -878,24 +1237,34 @@ function App() {
       if (!agentSessionIdRef.current) {
         const createdSession = await createAgentSession(serverProjectId, serverDeckId);
         agentSessionIdRef.current = createdSession.id;
+        window.localStorage.setItem(ACTIVE_AGENT_SESSION_STORAGE_KEY, createdSession.id);
       }
       const sessionId = agentSessionIdRef.current;
       if (!sessionId) throw new Error('Agent 会话未创建');
       const run = await sendAgentMessage(
         sessionId,
-        requestText,
+        requestForAgent,
         attachment ? [{ id: attachment.id, name: attachment.name, size: attachment.size, content_type: attachment.type || 'application/octet-stream' }] : [],
         targetSlideId,
+        selectedSkillNames,
+        selectedTemplate,
+        targetSlideId ? regionHint : null,
       );
+      serverRunStarted = true;
       const completed = await streamAgentEvents(
         run.id,
         (event) => handleAgentEvent(event, runId, run.id, targetSlideId, () => { appliedIr = true; }),
+        { onStatus: handleAgentStreamStatus },
       );
       if (completed.status === 'awaiting_confirmation') {
         setMessage('方案已生成 · 等待确认');
         return;
       }
       setJob({ id: completed.id, deck_id: completed.deck_id, status: completed.status, current_step: completed.current_step, error: completed.error });
+      if (completed.mode === 'chat') {
+        setMessage('已回答 · 画布未修改');
+        return;
+      }
       setWorkspaceMode('editor');
       if (wasCreating) setAgentScope('slide');
       setAgentMessages((messages) => [...messages, { role: 'agent', text: `生成完成，${targetSlideId ? '当前页' : '整份演示文稿'}已更新到画布，现在可以继续编辑。` }]);
@@ -909,6 +1278,12 @@ function App() {
         setMessage('画布已更新 · PPT 渲染失败');
         return;
       }
+      if (serverRunStarted) {
+        const detail = error instanceof Error ? error.message : 'Agent 运行失败';
+        setAgentMessages((messages) => [...messages, { role: 'agent', text: `服务端任务失败：${detail}。执行轨迹已保留，可检查模型配置后重试。` }]);
+        setMessage('Agent 任务失败 · 未覆盖当前画布');
+        return;
+      }
       // The local fallback keeps the canvas usable when the optional backend is not running.
       setPendingPlan(null);
       const fallbackSlideId = targetSlideId ?? slide.id;
@@ -916,12 +1291,15 @@ function App() {
       setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === fallbackSlideId ? { ...item, elements, notes: `Generated locally from: ${requestText}${attachment ? `\nAttachment: ${attachment.name}` : ''}` } : item) }));
       setWorkspaceMode('editor');
       setSelectedSlideId(fallbackSlideId);
-      setSelectedElementId(elements[0]?.id ?? null);
       setJob({ id: `local-${Date.now()}`, deck_id: deck.deck_id, status: 'completed', current_step: 'local_render' });
-      setAgentMessages((messages) => [...messages, { role: 'agent', text: `后端暂不可用，已使用本地演示模式生成。${error instanceof Error ? `（${error.message}）` : ''}` }]);
+      setAgentMessages((messages) => [...messages, { role: 'agent', text: `后端暂不可用，已使用本地演示模式生成。${attachmentIsImage ? '本地演示模式不能理解或应用上传图片；启动后端后重新提交即可。' : ''}${error instanceof Error ? `（${error.message}）` : ''}` }]);
       setMessage('本地演示模式 · 启动后端后可使用真实 Agent');
     } finally {
-      if (agentRunRef.current === runId) setAgentBusy(false);
+      if (agentRunRef.current === runId) {
+        setAgentBusy(false);
+        setAgentConnection('disconnected');
+        setStreamingReply(null);
+      }
     }
   }
 
@@ -929,25 +1307,39 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark">D</div><div><strong>Deckly</strong><span>PPT Agent</span></div></div>
-        <button className="new-ppt-button" onClick={newPresentation}><span>＋</span>新建 PPT</button>
-        <nav className="main-nav"><button className="nav-item"><span>✦</span>灵感库</button><button className="nav-item"><span>◫</span>品牌资产</button><button className="nav-item"><span>◇</span>技能插件</button></nav>
+        <button className="new-ppt-button" onClick={() => void newPresentation()}><span>＋</span>新建 PPT</button>
+        <nav className="main-nav"><button className={`nav-item ${resourceSection === 'templates' ? 'active' : ''}`} onClick={() => setResourceSection('templates')} title="9 套内置视觉风格，可 @ 引用"><span>▦</span>模板库</button><button className={`nav-item ${resourceSection === 'inspiration' ? 'active' : ''}`} onClick={() => setResourceSection('inspiration')} title="贴入行业报告、产品卖点、案例，创作时自动检索引用"><span>✦</span>参考资料</button><button className={`nav-item ${resourceSection === 'brand' ? 'active' : ''}`} onClick={() => setResourceSection('brand')} title="品牌色与字体会强制用于生成结果"><span>◫</span>品牌规范</button><button className={`nav-item ${resourceSection === 'skills' ? 'active' : ''}`} onClick={() => setResourceSection('skills')} title="Agent 的专项能力，支持外部 SKILL.md"><span>◇</span>技能插件</button></nav>
         <div className="sidebar-label">历史项目</div>
         {history.length === 0 ? <div className="project-card"><span className="project-dot" /><div><strong>Canvas Workspace</strong><small>{projectId ? `ID ${projectId.slice(0, 8)}` : '未连接'}</small></div></div> : history.map((entry) => (
-          <button key={entry.id} className="project-card history-project-card" onClick={() => restoreHistory(entry)} title="恢复这个历史项目">
+          <div
+            key={entry.id}
+            className="project-card history-project-card"
+            role="button"
+            tabIndex={0}
+            onClick={() => restoreHistory(entry)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                restoreHistory(entry);
+              }
+            }}
+            title="恢复这个历史项目"
+          >
             <span className="project-dot" /><div><strong>{entry.title}</strong><small>{new Date(entry.savedAt).toLocaleString()}</small></div>
-          </button>
+            <button type="button" className="history-delete" title="删除这个历史项目" aria-label={`删除 ${entry.title}`} onClick={(event) => { event.stopPropagation(); void deleteHistoryEntry(entry); }}>×</button>
+          </div>
         ))}
         <div className="sidebar-footer"><span className="avatar">魏</span><div><strong>创作者</strong><small>个人工作区</small></div><span className="more">•••</span></div>
       </aside>
 
       <main className="workspace">
         <header className="topbar">
-          <div className="breadcrumbs"><span>画布工作台</span>{workspaceMode === 'editor' && <><b>/</b><input value={deck.title} onChange={(event) => updateDeckTitle(event.target.value)} aria-label="Deck title" /></>}</div>
-          {workspaceMode === 'start' ? <div className="top-actions"><span className="local-mode">AI 创作模式</span></div> : <div className="top-actions"><span className={`status-dot ${job?.status === 'completed' ? 'success' : ''}`} /><span className="save-state">{message}</span><span className="local-mode">{serverDeckIdRef.current ? '已连接 Agent' : '本地模式'}</span><button className="ghost-button" onClick={exportPptx} disabled={generating}>{generating ? '渲染中…' : '导出 PPTX'}</button><button className="ghost-button" onClick={saveCurrentDeck}>保存</button><button className="primary-button" onClick={exportDesign} disabled={generating}>{generating ? '导出中…' : '导出 JSON'}<span>↓</span></button></div>}
+          <div className="breadcrumbs"><span>{resourceSection ? 'Agent 资源中心' : '画布工作台'}</span>{resourceSection ? <><b>/</b><strong>{resourceSection === 'templates' ? '模板库' : resourceSection === 'inspiration' ? '参考资料' : resourceSection === 'brand' ? '品牌规范' : '技能插件'}</strong></> : workspaceMode === 'editor' && <><b>/</b><input value={deck.title} onChange={(event) => updateDeckTitle(event.target.value)} aria-label="Deck title" /></>}</div>
+          {resourceSection ? <div className="top-actions"><button className="ghost-button" onClick={() => setResourceSection(null)}>返回画布</button></div> : workspaceMode === 'start' ? <div className="top-actions"><span className="local-mode">AI 创作模式</span></div> : <div className="top-actions"><span className={`status-dot ${job?.status === 'completed' ? 'success' : ''}`} /><span className="save-state">{message}</span><span className="local-mode">{highFidelityMode ? 'PPTAgent 高保真' : serverDeckIdRef.current ? '已连接 Agent' : '本地模式'}</span><button className="ghost-button" onClick={openVersions}>版本</button><button className="primary-button" onClick={exportPptx} disabled={generating}>{generating ? '处理中…' : highFidelityMode ? '下载高保真 PPTX' : '导出 PPTX'}</button></div>}
         </header>
-        <input ref={agentAttachmentInputRef} className="hidden-input" type="file" accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.json" onChange={handleAgentAttachmentChange} />
+        <input ref={agentAttachmentInputRef} className="hidden-input" type="file" accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.json,.png,.jpg,.jpeg,.webp" onChange={handleAgentAttachmentChange} />
 
-        {workspaceMode === 'start' ? (
+        {resourceSection ? <ResourceHub section={resourceSection} onSelectTemplate={(templateId) => { setSelectedTemplate(templateId); setResourceSection(null); }} /> : workspaceMode === 'start' ? (
           <section className="creation-screen">
             <div className="creation-hero">
               <div className="creation-mark">✦</div>
@@ -956,16 +1348,21 @@ function App() {
               <p>告诉我主题、受众和风格，Agent 会生成一份可继续编辑的 PPT。</p>
             </div>
             <form className="creation-composer" onSubmit={submitAgent}>
-              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small><button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
-              <textarea value={agentPrompt} onChange={(event) => setAgentPrompt(event.target.value)} placeholder="输入你想创作的内容，例如：为 AI 产品做一份 5 页发布会 PPT…" rows={5} aria-label="开始创作" />
-              <div className="creation-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? 'Agent 正在整理方案…' : agentAttachment?.uploading ? '正在上传并解析附件…' : '描述主题、页数、风格和受众'}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '生成方案'} <span>↗</span></button></div>
+              <div className="composer-options"><SkillPicker skills={availableSkills} value={selectedSkillName} onChange={setSelectedSkillName} disabled={agentBusy} autoLabel="自动选择" /></div>
+              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small>{!agentAttachment.uploading && !isImageAttachment(agentAttachment) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase()} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}<button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
+              {selectedTemplateMeta && <div className="attachment-chip template-chip"><span>🎨</span><span className="attachment-name">{selectedTemplateMeta.name}</span><small>本次生成锁定该风格</small><button type="button" onClick={() => setSelectedTemplate(null)} aria-label="移除模板">×</button></div>}
+              <div className="composer-textarea">
+                <textarea ref={composerTextareaRef} value={agentPrompt} onChange={handleComposerChange} onKeyDown={handleAgentComposerKeyDown} onBlur={() => setMention(null)} placeholder="输入你想创作的内容，@ 可引用模板或技能，例如：为 AI 产品做一份 5 页发布会 PPT…" rows={5} aria-label="开始创作" />
+                {mention && <MentionMenu items={mentionItems} activeIndex={mention.index} onPick={applyMention} />}
+              </div>
+              <div className="creation-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? 'Agent 正在整理方案…' : agentAttachment?.uploading ? '正在上传并解析附件…' : 'Enter 发送 · Shift+Enter 换行 · @ 引用'}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '生成方案'} <span>↗</span></button></div>
             </form>
             <div className="creation-suggestions"><span>试试：</span><button type="button" onClick={() => setAgentPrompt('为 AI 产品做一份 5 页发布会 PPT')}>产品发布会</button><button type="button" onClick={() => setAgentPrompt('制作一份简洁的季度业务复盘 PPT')}>季度复盘</button><button type="button" onClick={() => setAgentPrompt('做一份面向投资人的创业项目介绍 PPT')}>项目介绍</button></div>
             {pendingPlan && <AgentPlanCard plan={pendingPlan.plan} status={pendingPlan.status} busy={agentBusy} onConfirm={confirmAgentPlan} />}
             {agentBusy && <div className="creation-progress"><span className="progress-dot" />{pendingPlan ? '正在按方案生成 PPT，完成后会自动打开画布…' : '正在整理内容方案，确认后才会生成 PPT…'}</div>}
           </section>
         ) : (
-        <div className={`editor-layout ${propertiesOpen ? 'with-dock' : ''}`}>
+        <div className="editor-layout">
           <section className="slides-panel">
             <div className="panel-heading"><div><span className="eyebrow">STORYBOARD</span><h2>演示文稿</h2></div><button className="present-button" onClick={startPresentation} title="从当前页播放幻灯片" aria-label="播放幻灯片">▶ 播放</button></div>
             <div className="slide-count">{deck.slides.length} 个页面</div>
@@ -976,25 +1373,16 @@ function App() {
                   className={`slide-card ${item.id === slide.id ? 'selected' : ''}`}
                   role="button"
                   tabIndex={0}
-                  onClick={() => { setSelectedSlideId(item.id); setSelectedElementId(item.elements[0]?.id ?? null); setPropertiesOpen(true); setRightTab('properties'); }}
+                  onClick={() => setSelectedSlideId(item.id)}
                   onKeyDown={(event) => {
                     if (event.target !== event.currentTarget) return;
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault();
                       event.stopPropagation();
                       setSelectedSlideId(item.id);
-                      setSelectedElementId(item.elements[0]?.id ?? null);
-                      setPropertiesOpen(true);
-                      setRightTab('properties');
-                    }
-                    if (event.key === 'Delete' && deck.slides.length > 1) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      deleteSlide(item.id);
                     }
                   }}
                 >
-                  <button type="button" className="slide-delete" title="删除页面" aria-label={`删除页面 ${index + 1}`} onClick={(event) => { event.stopPropagation(); deleteSlide(item.id); }}>×</button>
                   <div className="slide-number">{String(index + 1).padStart(2, '0')}</div>
                   <div className="thumbnail" style={backgroundStyle(item.background)}>
                     {item.elements.map((element) => <div key={element.id} className={`thumb-element ${element.type}`} style={elementStyle(element, item)} />)}
@@ -1003,86 +1391,92 @@ function App() {
                 </div>
               ))}
             </div>
-            <button className="add-slide-button" onClick={addSlide}>＋ 添加页面</button>
           </section>
 
           <section className="canvas-panel">
-            <div className="canvas-toolbar"><div className="toolbar-group"><button className={`tool-button ${propertiesOpen ? 'active' : ''}`} onClick={() => setPropertiesOpen((value) => !value)} aria-expanded={propertiesOpen} title={propertiesOpen ? '收起右侧面板' : '展开右侧面板'}>侧栏⌄</button></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
+            <div className="canvas-toolbar"><div className="toolbar-group"><span className="canvas-mode-label">预览模式</span><button className={`tool-button ${selectMode ? 'active' : ''}`} onClick={() => { setSelectMode((value) => !value); setRegionRect(null); }} title="框选一块区域，让 AI 只修改这块内容">⬚ 圈选</button></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
             <div className="canvas-area">
-              <div className="canvas-stage-wrap" style={{ transform: `scale(${zoom / 100})` }}><div className="canvas-stage" ref={stageRef} style={backgroundStyle(slide.background)} onPointerDown={() => setSelectedElementId(null)} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerLeave={endDrag}>
-                {slide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, slide, element.id === selectedElementId, startDrag))}
+              <div className="canvas-stage-wrap" style={{ transform: `scale(${zoom / 100})` }}><div className={`canvas-stage ${selectMode ? 'is-selecting' : ''}`} ref={stageRef} style={backgroundStyle(slide.background)} onPointerDown={selectMode ? startRegionSelect : undefined} onPointerMove={selectMode ? moveRegionSelect : undefined} onPointerUp={selectMode ? endRegionSelect : undefined}>
+                {slide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, slide))}
+                {regionRect && <div className="region-rect" style={{ left: `${regionRect.x * 100}%`, top: `${regionRect.y * 100}%`, width: `${regionRect.w * 100}%`, height: `${regionRect.h * 100}%` }} />}
               </div><div className="canvas-meta"><span>16:9 · {slide.width.toFixed(3)} × {slide.height.toFixed(1)} in</span><span>页面 {deck.slides.findIndex((item) => item.id === slide.id) + 1} / {deck.slides.length}</span></div></div>
             </div>
-            <div className="canvas-hint"><span>拖动元素调整位置</span><span>·</span><span>选中后在右侧编辑属性</span><span>·</span><span>Delete 删除选中元素</span></div>
+            <div className="canvas-hint">{selectMode ? <><span>在画布上拖拽框选要修改的区域</span><span>·</span><span>完成后到右侧输入修改要求</span></> : <><span>预览模式</span><span>·</span><span>修改请使用右侧 AI 助手</span><span>·</span><span>导出可下载 PPTX</span></>}</div>
           </section>
 
-          <aside className={`right-dock ${propertiesOpen ? '' : 'is-hidden'}`}>
-            <div className="dock-tabs" role="tablist" aria-label="右侧面板">
-              <button type="button" role="tab" aria-selected={rightTab === 'properties'} className={rightTab === 'properties' ? 'active' : ''} onClick={() => setRightTab('properties')}>属性</button>
-              <button type="button" role="tab" aria-selected={rightTab === 'agent'} className={rightTab === 'agent' ? 'active' : ''} onClick={() => setRightTab('agent')}>AI 助手</button>
-              <button type="button" className="dock-collapse" onClick={() => setPropertiesOpen(false)} title="收起右侧面板" aria-label="收起右侧面板">×</button>
-            </div>
-            <section className={`agent-panel ${rightTab === 'agent' ? '' : 'is-hidden'}`}>
+          <aside className="right-dock">
+            <section className="agent-panel">
+            {(agentBusy || agentTrace.length > 0) && <details className="agent-run-status" open={agentBusy} aria-live="polite">
+              <summary>
+                <span className={`agent-connection ${agentConnection}`} />
+                <span>{agentBusy ? agentActivity : '本次处理完成'}</span>
+                <b>{agentBusy ? '用时' : '共用时'} {elapsedLabel(agentElapsedMs)}</b>
+              </summary>
+              <div className="agent-trace-list">
+                {agentTrace.map((entry, index) => <div className={`agent-trace-item ${entry.tone ?? ''}`} key={`${entry.label}-${entry.detail}-${index}`}>
+                  <strong>{entry.label}</strong><span>{entry.detail}</span>{entry.elapsedMs !== undefined && <small>{elapsedLabel(entry.elapsedMs)}</small>}
+                </div>)}
+              </div>
+            </details>}
             <div className="agent-messages" aria-live="polite">
               {agentMessages.map((message, index) => <div key={`${message.role}-${index}`} className={`agent-message ${message.role}`}><span className="agent-avatar">{message.role === 'agent' ? '✦' : '你'}</span><p>{message.text}</p></div>)}
+              {streamingReply !== null && <div className="agent-message agent streaming"><span className="agent-avatar">✦</span><p>{streamingReply}<span className="stream-caret" /></p></div>}
               {pendingPlan && <AgentPlanCard plan={pendingPlan.plan} status={pendingPlan.status} busy={agentBusy} onConfirm={confirmAgentPlan} />}
             </div>
             <form className="agent-composer" onSubmit={submitAgent}>
-              <div className="agent-scope" role="group" aria-label="编辑范围">
-                <button type="button" className={agentScope === 'slide' ? 'active' : ''} onClick={() => setAgentScope('slide')} disabled={agentBusy}>仅当前页</button>
-                <button type="button" className={agentScope === 'deck' ? 'active' : ''} onClick={() => setAgentScope('deck')} disabled={agentBusy}>整份</button>
+              <div className="composer-options"><div className="agent-scope" role="group" aria-label="编辑范围">
+                  <button type="button" className={agentScope === 'slide' ? 'active' : ''} onClick={() => setAgentScope('slide')} disabled={agentBusy}>仅当前页</button>
+                  <button type="button" className={agentScope === 'deck' ? 'active' : ''} onClick={() => setAgentScope('deck')} disabled={agentBusy}>整份</button>
+                </div><SkillPicker skills={availableSkills} value={selectedSkillName} onChange={setSelectedSkillName} disabled={agentBusy} autoLabel="自动技能" /></div>
+              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small>{!agentAttachment.uploading && !isImageAttachment(agentAttachment) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase()} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}<button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
+              {regionHint && <div className="attachment-chip region-chip"><span>⬚</span><span className="attachment-name">已圈选页面区域</span><small>{Math.round((regionHint.w / slide.width) * 100)}% 宽 × {Math.round((regionHint.h / slide.height) * 100)}% 高</small><button type="button" onClick={() => setRegionHint(null)} aria-label="清除圈选">×</button></div>}
+              {selectedTemplateMeta && <div className="attachment-chip template-chip"><span>🎨</span><span className="attachment-name">{selectedTemplateMeta.name}</span><small>本次生成锁定该风格</small><button type="button" onClick={() => setSelectedTemplate(null)} aria-label="移除模板">×</button></div>}
+              <div className="composer-textarea">
+                <textarea ref={composerTextareaRef} value={agentPrompt} onChange={handleComposerChange} onKeyDown={handleAgentComposerKeyDown} onBlur={() => setMention(null)} placeholder="可以讨论方案、询问建议，或直接描述要修改的内容；@ 可引用模板或技能…" rows={4} aria-label="AI 指令" />
+                {mention && <MentionMenu items={mentionItems} activeIndex={mention.index} onPick={applyMention} />}
               </div>
-              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small><button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
-              <textarea value={agentPrompt} onChange={(event) => setAgentPrompt(event.target.value)} placeholder="描述你想生成或修改的内容…" rows={4} aria-label="AI 指令" />
-              <div className="agent-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? '正在生成…' : agentAttachment?.uploading ? '正在上传附件…' : agentScope === 'slide' ? '仅修改当前页' : '重写整份演示文稿'}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '生成中…' : '发送'} <span>↗</span></button></div>
+              <div className="agent-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? '正在处理…' : agentAttachment?.uploading ? '正在上传附件…' : `${agentScope === 'slide' ? '当前页范围' : '整份范围'} · Enter 发送`}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '发送'} <span>↗</span></button></div>
             </form>
             <div className="agent-suggestions"><span>试试：</span><button type="button" onClick={() => setAgentPrompt('把当前页面标题改得更有冲击力')}>优化标题</button><button type="button" onClick={() => setAgentPrompt('为这一页补充一个三点要点区块')}>补充内容</button></div>
-            </section>
-
-            <section className={`inspector-panel properties-tray ${rightTab === 'properties' ? '' : 'is-hidden'}`}>
-            <input ref={imageInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleImageFileChange} />
-            <input ref={backgroundInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleBackgroundFileChange} />
-            <div className="inspector-section insert-section"><div className="section-title">插入</div><div className="insert-actions"><button onClick={addText}>T 文本</button><button onClick={addShape}>◇ 形状</button><button onClick={() => chooseImage()}>▧ 图片</button></div></div>
-            {!selectedElement && <div className="empty-inspector"><div className="empty-icon">✦</div><strong>选择一个元素</strong><span>点击画布中的文本、形状或图片，属性面板会自动展开；选中后按 Delete 可删除。</span><button className="outline-button" onClick={() => chooseImage()}>插入本地图片</button></div>}
-            {selectedElement && <div className="inspector-content">
-              {selectedElement.type === 'text' && <div className="inspector-section"><div className="section-title">文本</div><label className="field"><span>内容</span><textarea value={selectedElement.text} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, text: event.target.value } : item)} /></label><div className="field-grid"><NumberField label="字号" value={selectedElement.style?.font_size ?? 24} onChange={(value) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, font_size: value } } : item)} /><label className="field compact-field"><span>颜色</span><input type="color" value={selectedElement.style?.color ?? '#111827'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, color: event.target.value } } : item)} /></label></div><div className="segmented"><button className={selectedElement.style?.bold ? 'active' : ''} onClick={() => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, bold: !item.style?.bold } } : item)}>粗体</button><button className={selectedElement.style?.italic ? 'active' : ''} onClick={() => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, italic: !item.style?.italic } } : item)}>斜体</button></div></div>}
-              {selectedElement.type === 'shape' && <div className="inspector-section"><div className="section-title">形状</div><label className="field"><span>类型</span><select value={selectedElement.shape ?? 'rect'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, shape: event.target.value as ShapeElement['shape'] } : item)}><option value="rect">矩形</option><option value="roundRect">圆角矩形</option><option value="ellipse">椭圆</option><option value="line">线条</option></select></label><div className="field-grid"><label className="field compact-field"><span>填充</span><input type="color" value={selectedElement.fill?.color ?? '#E2E8F0'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, fill: { ...item.fill, color: event.target.value } } : item)} /></label><label className="field compact-field"><span>描边</span><input type="color" value={selectedElement.stroke?.color ?? '#94A3B8'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, stroke: { ...item.stroke, color: event.target.value } } : item)} /></label></div></div>}
-              {selectedElement.type === 'image' && <div className="inspector-section"><div className="section-title">图片</div><button className="outline-button" onClick={() => chooseImage(selectedElement.id)}>替换图片</button><label className="field"><span>适应方式</span><select value={selectedElement.fit ?? 'contain'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'image' ? { ...item, fit: event.target.value as ImageElement['fit'] } : item)}><option value="contain">完整显示</option><option value="cover">铺满裁切</option><option value="stretch">拉伸填充</option></select></label></div>}
-              {(selectedElement.type === 'image' || selectedElement.type === 'shape') && <div className="inspector-section"><div className="section-title">变换</div><div className="transform-actions"><button onClick={() => scaleSelected(0.9)}>缩小</button><button onClick={() => scaleSelected(1.1)}>放大</button><button onClick={() => rotateSelected(-15)}>↶ 左转 15°</button><button onClick={() => rotateSelected(15)}>↷ 右转 15°</button><button className={selectedElement.flipX ? 'active' : ''} onClick={() => flipSelected('x')}>水平翻转</button><button className={selectedElement.flipY ? 'active' : ''} onClick={() => flipSelected('y')}>垂直翻转</button></div><div className="transform-angle">当前角度：{selectedElement.rotation ?? 0}° · 水平：{selectedElement.flipX ? '已翻转' : '正常'} · 垂直：{selectedElement.flipY ? '已翻转' : '正常'}</div></div>}
-              <div className="inspector-section"><div className="section-title">操作</div><button className="danger-button" onClick={() => deleteElement(selectedElement.id)}>删除元素</button><p className="muted-copy">选中后也可以直接按 Delete 或 Backspace 删除。</p></div>
-            </div>}
-            <div className="inspector-section slide-settings">
-              <div className="section-title">页面背景</div>
-              <div className="background-preview" style={backgroundStyle(slide.background)} />
-              <label className="field compact-field"><span>背景颜色</span><input type="color" value={slide.background.color} onChange={(event) => updateSlide({ background: { ...slide.background, color: event.target.value } })} /></label>
-              <div className="background-actions">
-                <button className="outline-button" onClick={chooseBackgroundImage}>{slide.background.image ? '更换背景图' : '上传背景图'}</button>
-                {slide.background.image && <button className="ghost-danger" onClick={removeBackgroundImage}>移除</button>}
-              </div>
-              {slide.background.image && <label className="field compact-field"><span>图片填充</span><select value={slide.background.fit ?? 'contain'} onChange={(event) => updateSlide({ background: { ...slide.background, fit: event.target.value as SlideIR['background']['fit'] } })}><option value="contain">完整显示（不裁切）</option><option value="cover">铺满裁切</option><option value="stretch">拉伸填充</option></select></label>}
-              {slide.background.image && <p className="muted-copy">「铺满裁切」会裁掉图片边缘；想看到整张图请选「完整显示」。</p>}
-            </div>
             </section>
           </aside>
         </div>
         )}
-        <footer className="bottom-status"><span className="online-dot" /> 本地编辑模式 · 生成状态：{formatStep(job)}<span className="footer-spacer" /><span>Deckly Canvas v0.1</span></footer>
+        {!resourceSection && <footer className="bottom-status"><span className="online-dot" /> 本地编辑模式 · 生成状态：{formatStep(job)}<span className="footer-spacer" /><span>Deckly Canvas v0.1</span></footer>}
       </main>
 
+      {versionsOpen && (
+        <div className="versions-overlay" role="dialog" aria-modal="true" aria-label="版本历史" onClick={() => setVersionsOpen(false)}>
+          <div className="versions-panel" onClick={(event) => event.stopPropagation()}>
+            <div className="versions-head"><strong>版本历史</strong><button type="button" onClick={() => setVersionsOpen(false)} aria-label="关闭">×</button></div>
+            <div className="versions-list">
+              {versions.map((entry) => (
+                <div key={entry.id} className="version-row">
+                  <span className="version-badge">v{entry.version}</span>
+                  <div className="version-meta"><strong>{entry.label}</strong><small>{entry.created_at ? new Date(entry.created_at).toLocaleString() : ''}</small></div>
+                  <button type="button" onClick={() => void restoreVersion(entry)}>恢复此版本</button>
+                </div>
+              ))}
+              {versions.length === 0 && <div className="resource-empty">加载中，或还没有版本记录（AI 生成/修改后会自动创建）。</div>}
+            </div>
+            <p className="muted-copy">恢复时当前内容会先自动存为新版本，可随时再恢复回来。</p>
+          </div>
+        </div>
+      )}
       {presenting && (
         <div className="presentation-overlay" role="dialog" aria-modal="true" aria-label="幻灯片播放">
           <div className="presentation-topbar">
-            <span>{deck.title} · {presentIndex + 1} / {deck.slides.length}</span>
+            <span>{deck.title} · {presentIndex + 1} / {deck.slides.length}{autoPlay ? ' · 自动轮播中' : ''}</span>
             <button type="button" onClick={() => setPresenting(false)} aria-label="退出播放" title="退出播放（Esc）">×</button>
           </div>
           <div
             className="presentation-shell"
-            onClick={() => setPresentIndex((index) => Math.min(index + 1, deck.slides.length - 1))}
+            onClick={() => setPresentIndex((index) => (index + 1) % deck.slides.length)}
             title="点击进入下一页"
           >
             <div className="presentation-frame" style={{ transform: `scale(${presentScale})` }}>
-              <div className="presentation-stage" style={backgroundStyle(presentationSlide.background)}>
-                {presentationSlide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, presentationSlide, false, () => undefined))}
+              <div key={presentIndex} className="slide-enter presentation-stage" style={backgroundStyle(presentationSlide.background)}>
+                {presentationSlide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element, index) => renderElement(element, presentationSlide, 120 + index * 90))}
               </div>
             </div>
           </div>
@@ -1090,6 +1484,17 @@ function App() {
             <button type="button" onClick={() => setPresentIndex((index) => Math.max(index - 1, 0))} disabled={presentIndex === 0} aria-label="上一页">‹</button>
             <span>{presentIndex + 1} / {deck.slides.length}</span>
             <button type="button" onClick={() => setPresentIndex((index) => Math.min(index + 1, deck.slides.length - 1))} disabled={presentIndex === deck.slides.length - 1} aria-label="下一页">›</button>
+            <span className="present-divider" />
+            <button type="button" className={autoPlay ? 'active' : ''} onClick={() => setAutoPlay((value) => !value)} title="按设定间隔自动轮播并循环">{autoPlay ? '⏸ 轮播中' : '▶ 自动轮播'}</button>
+            <select className="present-interval" value={autoPlaySeconds} onChange={(event) => setAutoPlaySeconds(Number(event.target.value))} aria-label="轮播间隔">
+              <option value={3}>3 秒</option>
+              <option value={5}>5 秒</option>
+              <option value={8}>8 秒</option>
+              <option value={12}>12 秒</option>
+            </select>
+            <button type="button" className={bgmPlaying ? 'active' : ''} onClick={toggleBgm} title={bgmName ? '播放 / 暂停背景音乐' : '添加背景音乐'}>🎵</button>
+            {bgmName && <span className="bgm-name" title={bgmName}>{bgmName}</span>}
+            <input ref={bgmInputRef} type="file" accept="audio/*" onChange={handleBgmFileChange} hidden />
           </div>
         </div>
       )}
