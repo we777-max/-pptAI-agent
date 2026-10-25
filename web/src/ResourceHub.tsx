@@ -171,7 +171,9 @@ export function ResourceHub({ section, onSelectTemplate }: { section: ResourceSe
 
   const heading = section === 'templates' ? '风格模板库' : section === 'inspiration' ? '参考资料与长期记忆' : section === 'brand' ? '品牌规范' : '技能插件与 MCP';
   // 显式 boolean 注解阻止 TS 把 showForm 的假值分支窄化 section 类型。
-  const showForm: boolean = section !== 'skills' && section !== 'templates';
+  const showForm: boolean =
+    (section !== 'skills' && section !== 'templates') ||
+    (section === 'skills' && (tab === 'installed' || tab === 'mcp'));
 
   return (
     <section className="resource-hub">
