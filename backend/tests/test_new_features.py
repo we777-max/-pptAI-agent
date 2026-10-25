@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from sqlalchemy import select
@@ -181,3 +182,44 @@ def test_attach_stock_images_skips_when_disabled(db_session, test_settings, monk
         specs,
     )
     assert result.slides[0].elements == []
+
+
+def test_write_slide_prompt_injects_region_instruction():
+    """端到端链路最后验证：Writer 实际发出的请求体必须包含区域指令。"""
+    import httpx
+
+    from app.agent.layout import OutlineSlide
+    from app.agent.provider import AgentRequest, OpenAICompatibleProvider
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+        )
+
+    provider = OpenAICompatibleProvider(
+        name="t", label="测试", api_key="k", base_url="https://api.test",
+        model="m", timeout_seconds=5, max_slides=5, max_tokens=100,
+        transport=httpx.MockTransport(handler),
+    )
+    deck = DeckIR.model_validate(
+        {"deck_id": "d", "title": "t", "slides": [{"id": "s", "elements": []}]}
+    )
+    slide = OutlineSlide(title="标题", layout="cover")
+
+    with pytest.raises(Exception):
+        provider.write_slide(
+            AgentRequest(prompt="改标题", region_hint=(1.0, 1.0, 6.0, 1.5)),
+            deck, slide, index=0, total=1,
+        )
+    content = captured["body"]["messages"][1]["content"]
+    assert "用户在画布上圈选了" in content
+    assert "左侧顶部" in content and "45%" in content
+
+    with pytest.raises(Exception):
+        provider.write_slide(
+            AgentRequest(prompt="改标题"), deck, slide, index=0, total=1,
+        )
+    assert "用户在画布上圈选了" not in captured["body"]["messages"][1]["content"]
