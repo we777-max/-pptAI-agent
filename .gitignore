@@ -1,9 +1,10 @@
 # Python
-.venv/
+.venv*/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.pytest-tmp/
 .ruff_cache/
 
 # Node / 前端
@@ -15,9 +16,17 @@ dist/
 .env
 .env.local
 
-# 运行时产物：SQLite 数据库与渲染输出
+# 运行时产物：SQLite 数据库、渲染输出与素材缓存
 backend/ppt_agent.db
-backend/data/*.pptx
+backend/data/*
+!backend/data/.gitkeep
+
+# 本地工具与会话目录
+.cache/
+.zcode/
+
+# 根目录下的二进制产物（测试导出的 PPT 等）
+/*.pptx
 
 # 编辑器与系统
 .DS_Store
