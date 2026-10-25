@@ -3,11 +3,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backend = Join-Path $root 'backend'
 $web = Join-Path $root 'web'
-$venvPython = Join-Path $backend '.venv\Scripts\python.exe'
+# 优先使用已装好依赖的 .venv311（项目要求 Python >= 3.11，系统默认版本可能不满足）。
+$venvPython = Join-Path $backend '.venv311\Scripts\python.exe'
 
 if (-not (Test-Path $venvPython)) {
-  Write-Host '首次运行：创建后端虚拟环境...' -ForegroundColor Cyan
-  py -m venv (Join-Path $backend '.venv')
+  Write-Host '首次运行：创建后端虚拟环境（.venv311）...' -ForegroundColor Cyan
+  py -3.11 -m venv (Join-Path $backend '.venv311')
   & $venvPython -m pip install -e "$backend[dev]"
 }
 
