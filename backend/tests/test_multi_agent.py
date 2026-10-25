@@ -165,7 +165,7 @@ def test_slide_writer_retries_once_and_records_both_attempts(db_session, test_se
             return super().write_slide(*args, **kwargs)
 
     provider = FlakyProvider()
-    monkeypatch.setattr("app.agent.service.get_agent_provider", lambda settings: provider)
+    monkeypatch.setattr("app.agent.service.get_agent_provider", lambda settings, session=None: provider)
     _, _, _, run, _ = _seed(db_session, target_slide_id="slide-2")
 
     run_agent(run.id, db_session, test_settings)

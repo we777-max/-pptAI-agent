@@ -51,6 +51,7 @@ from ..models import (
     KnowledgeDocument,
     McpServer,
     McpTool,
+    ModelProviderConfig,
     Project,
 )
 from ..schemas import (
@@ -80,6 +81,8 @@ from ..schemas import (
     McpToolUpdate,
     MemoryCreate,
     MemoryRead,
+    ModelProviderCreate,
+    ModelProviderUpdate,
     ProjectCreate,
     ProjectRead,
     SearchHit,
@@ -99,6 +102,7 @@ from ..services.attachments import (
 from ..services.knowledge import create_document, search_knowledge
 from ..services.mcp import McpError, call_tool, discover_tools
 from ..services.memory import search_memories, write_memory
+from ..services.model_config import PROVIDER_PRESETS, test_provider_connection
 from ..services.skills import (
     AGENT_ROLES,
     install_catalog_skill,
@@ -1272,3 +1276,112 @@ def delete_skill(skill_id: str, session: Session = Depends(get_session)) -> None
         )
     session.delete(skill)
     session.commit()
+
+
+def _provider_read(config: ModelProviderConfig) -> dict:
+    key = (config.api_key or "").strip()
+    return {
+        "id": config.id,
+        "name": config.name,
+        "display_name": config.display_name,
+        "base_url": config.base_url,
+        "model": config.model,
+        "enabled": config.enabled,
+        "is_active": config.is_active,
+        "has_key": bool(key),
+        "key_hint": f"****{key[-4:]}" if len(key) >= 8 else ("****" if key else None),
+        "updated_at": config.updated_at.isoformat() if config.updated_at else None,
+    }
+
+
+@router.get("/model-providers")
+def list_model_providers(session: Session = Depends(get_session)) -> list[dict]:
+    """界面模型供应商配置；首次访问自动预置常见供应商条目。"""
+    if session.scalar(select(ModelProviderConfig).limit(1)) is None:
+        session.add_all(
+            ModelProviderConfig(
+                name=name,
+                display_name=preset["display_name"],
+                base_url=preset["base_url"],
+                model=preset["model"],
+            )
+            for name, preset in PROVIDER_PRESETS.items()
+        )
+        session.add(
+            ModelProviderConfig(
+                name="custom",
+                display_name="自定义 OpenAI 兼容",
+                base_url="",
+                model="",
+            )
+        )
+        session.commit()
+    rows = session.scalars(select(ModelProviderConfig).order_by(ModelProviderConfig.name)).all()
+    return [_provider_read(row) for row in rows]
+
+
+@router.post("/model-providers", status_code=status.HTTP_201_CREATED)
+def create_model_provider(
+    payload: ModelProviderCreate, session: Session = Depends(get_session)
+) -> dict:
+    if session.scalar(select(ModelProviderConfig).where(ModelProviderConfig.name == payload.name)):
+        raise HTTPException(status_code=409, detail=f"标识 {payload.name} 已存在")
+    config = ModelProviderConfig(
+        name=payload.name,
+        display_name=payload.display_name,
+        base_url=payload.base_url.strip(),
+        api_key=payload.api_key.strip(),
+        model=payload.model.strip(),
+    )
+    session.add(config)
+    session.commit()
+    session.refresh(config)
+    return _provider_read(config)
+
+
+@router.patch("/model-providers/{provider_id}")
+def update_model_provider(
+    provider_id: str,
+    payload: ModelProviderUpdate,
+    session: Session = Depends(get_session),
+) -> dict:
+    config = session.get(ModelProviderConfig, provider_id)
+    if not config:
+        raise HTTPException(status_code=404, detail="provider not found")
+    values = payload.model_dump(exclude_unset=True)
+    if values.get("is_active") is True:
+        # 设为当前使用是互斥的：先清掉其他行的 active 标记。
+        for other in session.scalars(select(ModelProviderConfig).where(ModelProviderConfig.is_active.is_(True))):
+            other.is_active = False
+    for field in ("display_name", "base_url", "model", "enabled", "is_active"):
+        if field in values:
+            setattr(config, field, values[field])
+    if "api_key" in values and values["api_key"] is not None:
+        config.api_key = values["api_key"].strip()
+    session.commit()
+    session.refresh(config)
+    return _provider_read(config)
+
+
+@router.delete("/model-providers/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_model_provider(provider_id: str, session: Session = Depends(get_session)) -> None:
+    config = session.get(ModelProviderConfig, provider_id)
+    if not config:
+        raise HTTPException(status_code=404, detail="provider not found")
+    session.delete(config)
+    session.commit()
+
+
+@router.post("/model-providers/{provider_id}/test")
+def test_model_provider(
+    provider_id: str, session: Session = Depends(get_session)
+) -> dict:
+    """用存储的配置发一次最小请求，验证 Key 与模型可用。"""
+    config = session.get(ModelProviderConfig, provider_id)
+    if not config:
+        raise HTTPException(status_code=404, detail="provider not found")
+    if not (config.api_key or "").strip():
+        raise HTTPException(status_code=422, detail="请先填写 API Key")
+    if not (config.model or "").strip():
+        raise HTTPException(status_code=422, detail="请先填写模型名称")
+    return test_provider_connection(config.base_url, config.api_key.strip(), config.model.strip())

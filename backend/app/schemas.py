@@ -369,3 +369,21 @@ class SkillRead(BaseModel):
 class SkillRecommendRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
     limit: int = Field(default=5, ge=1, le=12)
+
+
+class ModelProviderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=48, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    display_name: str = Field(min_length=1, max_length=80)
+    base_url: str = Field(min_length=1, max_length=300)
+    api_key: str = Field(default="", max_length=400)
+    model: str = Field(default="", max_length=120)
+
+
+class ModelProviderUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=80)
+    base_url: str | None = Field(default=None, min_length=1, max_length=300)
+    # None 表示保持已存储的 Key 不变；空字符串表示清除。
+    api_key: str | None = Field(default=None, max_length=400)
+    model: str | None = Field(default=None, max_length=120)
+    enabled: bool | None = None
+    is_active: bool | None = None

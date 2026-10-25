@@ -360,6 +360,39 @@ export type StyleTemplate = {
 };
 
 export function listTemplates(): Promise<StyleTemplate[]> { return request('/api/v1/templates'); }
+
+export type ModelProviderInfo = {
+  id: string;
+  name: string;
+  display_name: string;
+  base_url: string;
+  model: string;
+  enabled: boolean;
+  is_active: boolean;
+  has_key: boolean;
+  key_hint?: string | null;
+  updated_at?: string | null;
+};
+
+export function listModelProviders(): Promise<ModelProviderInfo[]> {
+  return request('/api/v1/model-providers');
+}
+
+export function createModelProvider(payload: { name: string; display_name: string; base_url: string; api_key?: string; model?: string }): Promise<ModelProviderInfo> {
+  return request('/api/v1/model-providers', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function updateModelProvider(id: string, payload: { display_name?: string; base_url?: string; api_key?: string; model?: string; enabled?: boolean; is_active?: boolean }): Promise<ModelProviderInfo> {
+  return request(`/api/v1/model-providers/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+}
+
+export function deleteModelProvider(id: string): Promise<void> {
+  return request(`/api/v1/model-providers/${id}`, { method: 'DELETE' });
+}
+
+export function testModelProvider(id: string): Promise<{ ok: boolean; latency_ms: number; reply?: string; error?: string }> {
+  return request(`/api/v1/model-providers/${id}/test`, { method: 'POST' });
+}
 export function createSkill(payload: { name: string; description: string; instructions: string; allowed_roles: string[]; category?: string; when_to_use?: string; keywords?: string[]; model_invocable?: boolean; user_invocable?: boolean }): Promise<AgentSkill> {
   return request('/api/v1/skills', { method: 'POST', body: JSON.stringify(payload) });
 }

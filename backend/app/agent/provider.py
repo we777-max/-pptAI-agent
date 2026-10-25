@@ -1226,10 +1226,22 @@ def _requires_primary_provider(request: AgentRequest) -> bool:
     return "ppt-master" in request.skill_names
 
 
-def get_agent_provider(settings: Settings) -> AgentProvider:
+def get_agent_provider(settings: Settings, session: object | None = None) -> AgentProvider:
     mode = settings.agent_provider
     if mode == "mock":
         return MockAgentProvider()
+
+    # 界面里配置的供应商（model_provider_configs，启用且设为当前使用）优先于 .env。
+    if session is not None:
+        from ..services.model_config import build_provider_from_config
+
+        try:
+            db_provider = build_provider_from_config(session, settings)
+        except Exception:
+            logger.exception("读取界面模型配置失败，回退到 .env 配置")
+            db_provider = None
+        if db_provider is not None:
+            return db_provider
 
     minimax_key = (settings.minimax_api_key or "").strip()
     deepseek_key = (settings.deepseek_api_key or "").strip()

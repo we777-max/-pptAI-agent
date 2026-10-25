@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent } from 'react';
 import type { DeckIR, Job, SlideElement, SlideIR } from './types';
-import { confirmAgentRun, createAgentSession, createDeck, createProject, deckDownloadUrl, deleteDeck, generateDeck, getDeck, getProjectHistory, importAttachmentToKnowledge, listAgentMessages, listDeckAgentSessions, listDeckVersions, listSkills, listTemplates, restoreDeckVersion, sendAgentMessage, streamAgentEvents, updateDeck, uploadAttachment, waitForJob } from './api';
-import type { AgentEvent, AgentPlan, AgentSkill, AgentStreamStatus, DeckVersionInfo, StyleTemplate } from './api';
+import { confirmAgentRun, createAgentSession, createDeck, createProject, deckDownloadUrl, deleteDeck, generateDeck, getDeck, getProjectHistory, importAttachmentToKnowledge, listAgentMessages, listDeckAgentSessions, listDeckVersions, listModelProviders, listSkills, listTemplates, restoreDeckVersion, sendAgentMessage, streamAgentEvents, testModelProvider, updateDeck, updateModelProvider, uploadAttachment, waitForJob } from './api';
+import type { AgentEvent, AgentPlan, AgentSkill, AgentStreamStatus, DeckVersionInfo, ModelProviderInfo, StyleTemplate } from './api';
 import { ResourceHub, type ResourceSection } from './ResourceHub';
 
 const PROJECT_STORAGE_KEY = 'ppt-agent-project-id';
@@ -121,6 +121,151 @@ const AGENT_ROLE_LABELS: Record<string, string> = {
   visual_director: '视觉设计 Agent',
   reviewer: '内容审校 Agent',
 };
+
+const PROVIDER_PRESETS: Record<string, { label: string; base_url: string; model: string }> = {
+  deepseek: { label: 'DeepSeek', base_url: 'https://api.deepseek.com', model: 'deepseek-chat' },
+  minimax: { label: 'MiniMax', base_url: 'https://api.minimax.cn/v1', model: 'MiniMax-M3.1-Flash' },
+  zhipu: { label: '智谱 GLM', base_url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+  moonshot: { label: 'Kimi', base_url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  qwen: { label: '通义千问', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  custom: { label: '自定义', base_url: '', model: '' },
+};
+
+type ProviderDraft = { display_name?: string; base_url?: string; api_key?: string; model?: string; enabled?: boolean };
+
+function ModelSettingsModal({ onClose }: { onClose: () => void }) {
+  const [providers, setProviders] = useState<ModelProviderInfo[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
+  const [testResults, setTestResults] = useState<Record<string, string>>({});
+  const [busyId, setBusyId] = useState('');
+  const [notice, setNotice] = useState('');
+
+  function refresh() {
+    void listModelProviders()
+      .then((rows) => {
+        setProviders(rows);
+        setDrafts({});
+      })
+      .catch((error) => setNotice(error instanceof Error ? error.message : '加载失败'));
+  }
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  function draftOf(row: ModelProviderInfo): ProviderDraft {
+    return drafts[row.id] ?? {};
+  }
+
+  function setDraft(id: string, patch: ProviderDraft) {
+    setDrafts((current) => ({ ...current, [id]: { ...current[id], ...patch } }));
+  }
+
+  async function saveRow(row: ModelProviderInfo): Promise<boolean> {
+    const draft = draftOf(row);
+    const apiKey = draft.api_key?.trim();
+    setBusyId(row.id);
+    setNotice('');
+    try {
+      const updated = await updateModelProvider(row.id, {
+        display_name: draft.display_name?.trim() || row.display_name,
+        base_url: draft.base_url?.trim() ?? row.base_url,
+        model: draft.model?.trim() ?? row.model,
+        enabled: draft.enabled ?? row.enabled,
+        // Key 输入留空表示保留已存的 Key；只有真的输入了新值才提交。
+        ...(apiKey ? { api_key: apiKey } : {}),
+      });
+      setProviders((rows) => rows.map((item) => (item.id === updated.id ? updated : item)));
+      setDrafts((current) => ({ ...current, [row.id]: {} }));
+      setNotice(`「${updated.display_name}」已保存`);
+      return true;
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '保存失败');
+      return false;
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function testRow(row: ModelProviderInfo) {
+    if (!(await saveRow(row))) return;
+    setBusyId(row.id);
+    setTestResults((current) => ({ ...current, [row.id]: '测试中…' }));
+    try {
+      const result = await testModelProvider(row.id);
+      setTestResults((current) => ({
+        ...current,
+        [row.id]: result.ok ? `✓ 连接成功（${result.latency_ms}ms）${result.reply ? `：${result.reply}` : ''}` : `✗ ${result.error ?? '失败'}`,
+      }));
+    } catch (error) {
+      setTestResults((current) => ({ ...current, [row.id]: `✗ ${error instanceof Error ? error.message : '测试失败'}` }));
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function activate(row: ModelProviderInfo) {
+    if (!(await saveRow(row))) return;
+    setBusyId(row.id);
+    try {
+      await updateModelProvider(row.id, { is_active: true, enabled: true });
+      setNotice(`已切换到「${row.display_name}」，之后的生成将使用这个模型`);
+      refresh();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '切换失败');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  function applyPreset(id: string, presetName: string) {
+    const preset = PROVIDER_PRESETS[presetName];
+    if (preset) setDraft(id, { base_url: preset.base_url, model: preset.model });
+  }
+
+  return (
+    <div className="versions-overlay" role="dialog" aria-modal="true" aria-label="模型设置" onClick={onClose}>
+      <div className="versions-panel model-panel" onClick={(event) => event.stopPropagation()}>
+        <div className="versions-head"><strong>模型设置</strong><button type="button" onClick={onClose} aria-label="关闭">×</button></div>
+        <p className="muted-copy">填写任意 OpenAI 兼容服务的 API Key，点「设为当前使用」立即生效（优先于 .env 配置）。Key 只显示尾号。</p>
+        <div className="model-list">
+          {providers.map((row) => {
+            const draft = draftOf(row);
+            const active = draft.enabled ?? row.enabled;
+            return (
+              <div key={row.id} className={`model-row ${row.is_active ? 'is-active' : ''}`}>
+                <div className="model-row-head">
+                  <label className="model-name"><input type="radio" checked={row.is_active} onChange={() => void activate(row)} title="设为当前使用" />{PROVIDER_PRESETS[row.name]?.label ?? row.display_name}{row.is_active && <span className="active-badge">使用中</span>}</label>
+                  <label className="model-enabled"><input type="checkbox" checked={active} onChange={(event) => setDraft(row.id, { enabled: event.target.checked })} />启用</label>
+                </div>
+                <div className="model-fields">
+                  <label>显示名<input value={draft.display_name ?? row.display_name} onChange={(event) => setDraft(row.id, { display_name: event.target.value })} /></label>
+                  <label>Base URL<input value={draft.base_url ?? row.base_url} onChange={(event) => setDraft(row.id, { base_url: event.target.value })} placeholder="https://api.example.com/v1" /></label>
+                  <label>API Key<input type="password" value={draft.api_key ?? ''} onChange={(event) => setDraft(row.id, { api_key: event.target.value })} placeholder={row.has_key ? `已配置 ${row.key_hint}` : '未配置'} autoComplete="new-password" /></label>
+                  <label>模型<input value={draft.model ?? row.model} onChange={(event) => setDraft(row.id, { model: event.target.value })} placeholder="例如 deepseek-chat" /></label>
+                </div>
+                {row.name in PROVIDER_PRESETS && (
+                  <div className="model-quick"><span>预设：</span>{Object.entries(PROVIDER_PRESETS).map(([key, preset]) => (
+                    <button type="button" key={key} onClick={() => applyPreset(row.id, key)}>{preset.label}</button>
+                  ))}</div>
+                )}
+                <div className="model-actions">
+                  <button type="button" className="model-primary" disabled={busyId === row.id} onClick={() => void saveRow(row)}>保存</button>
+                  <button type="button" disabled={busyId === row.id} onClick={() => void testRow(row)}>测试连接</button>
+                  {row.is_active
+                    ? <span className="active-hint">当前生成使用此模型</span>
+                    : <button type="button" className="model-activate" disabled={busyId === row.id} onClick={() => void activate(row)}>设为当前使用</button>}
+                </div>
+                {testResults[row.id] && <div className={`model-test-result ${testResults[row.id].startsWith('✓') ? 'ok' : 'fail'}`}>{testResults[row.id]}</div>}
+              </div>
+            );
+          })}
+        </div>
+        {notice && <div className="model-notice">{notice}</div>}
+      </div>
+    </div>
+  );
+}
 
 function elapsedLabel(milliseconds: number): string {
   return milliseconds < 1000 ? `${Math.max(0.1, milliseconds / 1000).toFixed(1)} 秒` : `${(milliseconds / 1000).toFixed(1)} 秒`;
@@ -414,6 +559,7 @@ function App() {
   const [streamingReply, setStreamingReply] = useState<string | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [versions, setVersions] = useState<DeckVersionInfo[]>([]);
+  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [regionRect, setRegionRect] = useState<RegionRect | null>(null);
   const [regionHint, setRegionHint] = useState<RegionHint | null>(null);
@@ -1329,7 +1475,9 @@ function App() {
             <button type="button" className="history-delete" title="删除这个历史项目" aria-label={`删除 ${entry.title}`} onClick={(event) => { event.stopPropagation(); void deleteHistoryEntry(entry); }}>×</button>
           </div>
         ))}
-        <div className="sidebar-footer"><span className="avatar">魏</span><div><strong>创作者</strong><small>个人工作区</small></div><span className="more">•••</span></div>
+        <div className="sidebar-footer sidebar-footer-click" role="button" tabIndex={0} title="配置模型 API Key" onClick={() => setModelSettingsOpen(true)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setModelSettingsOpen(true); } }}>
+          <span className="avatar">魏</span><div><strong>创作者</strong><small>模型设置 ⚙</small></div><span className="more">⚙</span>
+        </div>
       </aside>
 
       <main className="workspace">
@@ -1463,6 +1611,7 @@ function App() {
           </div>
         </div>
       )}
+      {modelSettingsOpen && <ModelSettingsModal onClose={() => setModelSettingsOpen(false)} />}
       {presenting && (
         <div className="presentation-overlay" role="dialog" aria-modal="true" aria-label="幻灯片播放">
           <div className="presentation-topbar">

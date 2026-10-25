@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # auto: 优先 MiniMax，其次 DeepSeek，最后本地演示；也可显式指定单个 provider。
     agent_provider: Literal["auto", "minimax", "deepseek", "mock"] = "auto"
 
+    # 界面配置的自定义供应商（OpenAI 兼容）使用的参数。
+    provider_timeout_seconds: float = 180.0
+    provider_max_slides: int = 10
+
     # 导出 PPTX 的电影感预设：页面转场 + 自动换片 + 展台循环（写进 OOXML，PowerPoint 直接生效）。
     pptx_transition: Literal["off", "fade", "push", "wipe"] = "fade"
     pptx_auto_advance_seconds: int = 5

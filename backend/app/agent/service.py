@@ -776,7 +776,7 @@ def run_agent(run_id: str, session: Session, settings: Settings) -> None:
             history=_history(session, user_message, settings.agent_history_messages),
             target_slide_id=user_message.target_slide_id,
         )
-        provider = get_agent_provider(settings)
+        provider = get_agent_provider(settings, session)
 
         if run.mode == "chat":
             _progress(session, run, "chat", "running", "正在理解你的问题")
@@ -1065,7 +1065,7 @@ def apply_agent_plan(run_id: str, session: Session, settings: Settings) -> None:
                 ),
                 target_slide_id=None,
             )
-            provider = get_agent_provider(settings)
+            provider = get_agent_provider(settings, session)
             orchestrator = MultiAgentOrchestrator(
                 session,
                 run,
