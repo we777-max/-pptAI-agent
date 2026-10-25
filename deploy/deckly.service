@@ -1,0 +1,25 @@
+# Deckly PPT Agent —— systemd 服务单元
+# 用法：复制到服务器 /etc/systemd/system/deckly.service，然后
+#   systemctl daemon-reload && systemctl enable --now deckly
+# 日志：journalctl -u deckly -f
+
+[Unit]
+Description=Deckly PPT Agent API (FastAPI)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/deckly/backend
+# .env 同时被 pydantic-settings 读取；这里再声明一份保证环境一致（注释行会被 systemd 忽略）。
+EnvironmentFile=/opt/deckly/backend/.env
+ExecStart=/opt/deckly/backend/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8010 --workers 2
+Restart=always
+RestartSec=3
+# 服务崩溃/重启后，启动时的 recover_stale_runs 会把中断的生成任务标记为失败。
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
