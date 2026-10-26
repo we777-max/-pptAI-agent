@@ -19,6 +19,13 @@ if (-not (Test-Path (Join-Path $web 'node_modules'))) {
   Pop-Location
 }
 
+# 启动 PPTAgent 高保真 Sidecar（需要 Docker Desktop 在运行；跳过也不影响使用，自动回退内置布局）
+Write-Host '启动高保真渲染服务（PPTAgent Sidecar）...' -ForegroundColor Cyan
+docker compose -f (Join-Path $root 'docker-compose.pptagent.yml') up -d 2>$null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host 'Docker 未运行，已跳过高保真渲染（生成时使用内置布局）。' -ForegroundColor Yellow
+}
+
 Write-Host '启动后端：http://127.0.0.1:8010' -ForegroundColor Green
 Start-Process powershell.exe -WorkingDirectory $backend -ArgumentList @(
   '-NoExit', '-Command',
