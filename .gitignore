@@ -5,8 +5,9 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .pytest-tmp/
-backend/.pytest_multi*/
-backend/.pytest_debug/
+# 测试运行产生的临时目录（harness、rag、pptagent 等），一律不跟踪
+backend/.pytest_*/
+backend/.pytest-*/
 .ruff_cache/
 
 # Node / 前端
