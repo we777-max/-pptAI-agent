@@ -135,9 +135,14 @@ class PptAgentClient:
                 trust_env=False,
             ) as client:
                 response = client.post(f"{self.base_url}/v1/compose", json=payload)
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # 透传 Sidecar 的校验详情，方便定位上游接口漂移。
+                    raise PptAgentError(
+                        f"PPTAgent 排版接口返回 {response.status_code}："
+                        f"{response.text.strip()[:400]}"
+                    )
                 result = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPError as exc:
             raise PptAgentError(f"PPTAgent 排版请求失败：{exc}") from exc
         if result.get("ok") is not True:
             raise PptAgentError(str(result.get("error") or "PPTAgent 返回失败"))
