@@ -663,7 +663,7 @@ function RichSlideFrame({ html }: { html: string }) {
         srcDoc={html}
         sandbox=""
         title="Rich slide preview"
-        style={{ transform: `scale(${scale})` }}
+        style={{ transform: `scale(${scale})`, pointerEvents: 'none' }}
       />
     </div>
   );
@@ -763,6 +763,8 @@ function App() {
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [watermarkMenuOpen, setWatermarkMenuOpen] = useState(false);
   const watermarkInputRef = useRef<HTMLInputElement>(null);
+  const [bgMenuOpen, setBgMenuOpen] = useState(false);
+  const bgImageInputRef = useRef<HTMLInputElement>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [regionRect, setRegionRect] = useState<RegionRect | null>(null);
   const [regionHint, setRegionHint] = useState<RegionHint | null>(null);
@@ -1120,6 +1122,47 @@ function App() {
     setDeck((current) => ({ ...current, title }));
   }
 
+  function applyBackgroundToRichHtml(html: string, bg: { color?: string; image?: string | null }): string {
+    const cleaned = html.replace(/<style id="deckly-bg-override">[\s\S]*?<\/style>/g, '');
+    const bgCss = bg.image
+      ? `url("${bg.image.replace(/"/g, '\\"')}") center / cover no-repeat`
+      : (bg.color || '#FFFFFF');
+    const override = `<style id="deckly-bg-override">html,body,.slide,.def-cover{background:${bgCss} !important;background-size:cover !important;background-position:center !important;}</style>`;
+    return cleaned.includes('</head>') ? cleaned.replace('</head>', `${override}</head>`) : `${override}${cleaned}`;
+  }
+
+  function applySlideBackground(nextBg: { color: string; image?: string | null }, scope: 'slide' | 'all' = 'slide') {
+    markEdited();
+    setDeck((current) => ({
+      ...current,
+      slides: current.slides.map((item) => {
+        if (scope === 'slide' && item.id !== slide.id) return item;
+        const updatedBg = {
+          ...item.background,
+          color: nextBg.color,
+          image: nextBg.image ?? undefined,
+          fit: 'cover' as const,
+        };
+        const existingRich = typeof item.metadata?.rich_html === 'string' ? item.metadata.rich_html : '';
+        const updatedMeta = existingRich
+          ? { ...(item.metadata ?? {}), rich_html: applyBackgroundToRichHtml(existingRich, nextBg) }
+          : item.metadata;
+        return { ...item, background: updatedBg, metadata: updatedMeta };
+      }),
+    }));
+    setMessage(scope === 'all' ? '已将新背景应用到全部页面（预览与导出同步生效）' : '已更新当前页背景（预览与导出同步生效）');
+  }
+
+  function handleBgImageFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !file.type.startsWith('image/')) return;
+    void readImageFile(file, 1600).then((asset) => {
+      applySlideBackground({ color: slide.background.color || '#FFFFFF', image: asset.src }, 'slide');
+      setBgMenuOpen(false);
+    }).catch((error) => setMessage(error instanceof Error ? error.message : '背景图片读取失败'));
+  }
+
   function applyWatermark(next: WatermarkConfig | null) {
     markEdited();
     setDeck((current) => {
@@ -1399,7 +1442,9 @@ function App() {
     });
     setRegionRect(null);
     setSelectMode(false);
+    setAgentScope('slide');
     setMessage('已圈选区域 · 在右侧描述要如何修改这块内容');
+    window.setTimeout(() => composerTextareaRef.current?.focus(), 0);
   }
 
   function archiveCurrentSnapshot() {
@@ -2069,14 +2114,16 @@ function App() {
           </section>
 
           <section className="canvas-panel">
-            <div className="canvas-toolbar"><div className="toolbar-group"><span className={`canvas-mode-label ${editing ? 'is-edit' : ''} ${highFidelityMode ? 'is-locked' : ''}`}>{highFidelityMode ? '高保真 · 只读' : editing ? '元素编辑' : currentRichHtml ? '高颜值预览' : '预览'}</span><div className="canvas-mode-switch" role="group" aria-label="画布编辑模式"><button type="button" className={!editing ? 'active' : ''} onClick={() => { setCanvasMode('preview'); setSelectedElementId(null); }} title="Gamma 风格高颜值预览视图">{deckHasRichHtml ? '高颜值预览' : '不可编辑'}</button><button type="button" className={editing ? 'active' : ''} disabled={highFidelityMode} onClick={() => { setCanvasMode('edit'); setSelectMode(false); setRegionRect(null); }} title={highFidelityMode ? '高保真 Deck 由 PPTAgent 渲染，为保证版式还原不可逐元素编辑' : '切换到元素编辑模式，可拖动位置、修改文字与样式'}>元素编辑</button></div><button className={`tool-button ${selectMode ? 'active' : ''}`} onClick={() => { setSelectMode((value) => !value); setRegionRect(null); setSelectedElementId(null); }} title="框选一块区域，让 AI 只修改这块内容">⬚ 圈选</button><div className="watermark-menu"><input ref={watermarkInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleWatermarkFileChange} /><button type="button" className={`tool-button ${deckWatermark ? 'active' : ''}`} onClick={() => setWatermarkMenuOpen((v) => !v)} title="为整份 PPT 添加校徽或 Logo 水印">🏷 校徽/水印</button>{watermarkMenuOpen && <><div className="picker-backdrop" onClick={() => setWatermarkMenuOpen(false)} /><div className="watermark-pop"><div className="watermark-pop-title">整份 PPT 校徽 / 水印</div><div className="watermark-pos-grid"><button type="button" className={deckWatermark?.position === 'top-right' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'top-right', opacity: 0.9, auto_invert: true })}>右上角校徽</button><button type="button" className={deckWatermark?.position === 'bottom-left' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'bottom-left', opacity: 0.8, auto_invert: true })}>左下角页脚</button><button type="button" className={deckWatermark?.position === 'center' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'center', opacity: 0.14, auto_invert: true })}>居中淡水印</button><button type="button" className={!deckWatermark ? 'active' : ''} onClick={() => { applyWatermark(null); setWatermarkMenuOpen(false); }}>关闭水印</button></div><div className="watermark-actions"><button type="button" className="primary" onClick={() => { applyWatermark({ enabled: true, src: DEFAULT_SCHOOL_LOGO_URL, position: deckWatermark?.position ?? 'top-right', opacity: deckWatermark?.position === 'center' ? 0.14 : 0.9, auto_invert: true }); setWatermarkMenuOpen(false); }}>广州应科校徽</button><button type="button" onClick={() => watermarkInputRef.current?.click()}>上传图片</button></div></div></>}</div></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
+            <div className="canvas-toolbar"><div className="toolbar-group"><span className={`canvas-mode-label ${editing ? 'is-edit' : ''} ${highFidelityMode ? 'is-locked' : ''}`}>{highFidelityMode ? '高保真 · 只读' : editing ? '元素编辑' : currentRichHtml ? '高颜值预览' : '预览'}</span><div className="canvas-mode-switch" role="group" aria-label="画布编辑模式"><button type="button" className={!editing ? 'active' : ''} onClick={() => { setCanvasMode('preview'); setSelectedElementId(null); }} title="Gamma 风格高颜值预览视图">{deckHasRichHtml ? '高颜值预览' : '不可编辑'}</button><button type="button" className={editing ? 'active' : ''} disabled={highFidelityMode} onClick={() => { setCanvasMode('edit'); setSelectMode(false); setRegionRect(null); }} title={highFidelityMode ? '高保真 Deck 由 PPTAgent 渲染，为保证版式还原不可逐元素编辑' : '切换到元素编辑模式，可拖动位置、修改文字与样式'}>元素编辑</button></div><button className={`tool-button ${selectMode ? 'active' : ''}`} onClick={() => { setSelectMode((value) => !value); setRegionRect(null); setSelectedElementId(null); }} title="框选一块区域，让 AI 只修改这块内容">⬚ 圈选</button><div className="watermark-menu"><input ref={bgImageInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleBgImageFileChange} /><button type="button" className={`tool-button ${bgMenuOpen ? 'active' : ''}`} onClick={() => { setBgMenuOpen((v) => !v); setWatermarkMenuOpen(false); }} title="更换当前页或整份 PPT 的背景色或背景图">🎨 背景</button>{bgMenuOpen && <><div className="picker-backdrop" onClick={() => setBgMenuOpen(false)} /><div className="watermark-pop"><div className="watermark-pop-title">更换页面背景（支持预览与导出）</div><div className="bg-swatch-row">{[{ label: '企业深蓝', color: '#0B1736' }, { label: '浅灰白', color: '#F6F8FC' }, { label: '纯白', color: '#FFFFFF' }, { label: '暖象牙', color: '#F4EFE7' }, { label: '深空黑蓝', color: '#06131F' }, { label: '自然浅绿', color: '#F1F0E5' }].map((item) => (<button key={item.color} type="button" className="bg-swatch" style={{ background: item.color }} title={item.label} onClick={() => applySlideBackground({ color: item.color, image: null }, 'slide')} />))}</div><div className="bg-custom-row"><label><span>自定义颜色</span><input type="color" value={slide.background.color || '#F6F8FC'} onChange={(event) => applySlideBackground({ color: event.target.value, image: null }, 'slide')} /></label><button type="button" onClick={() => { applySlideBackground({ color: slide.background.color || '#F6F8FC', image: slide.background.image ?? null }, 'all'); setBgMenuOpen(false); }}>应用到全部页</button></div><div className="watermark-actions"><button type="button" className="primary" onClick={() => bgImageInputRef.current?.click()}>上传背景图</button><button type="button" onClick={() => { applySlideBackground({ color: '#FFFFFF', image: null }, 'slide'); setBgMenuOpen(false); }}>重置纯白</button></div></div></>}</div><div className="watermark-menu"><input ref={watermarkInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleWatermarkFileChange} /><button type="button" className={`tool-button ${deckWatermark ? 'active' : ''}`} onClick={() => setWatermarkMenuOpen((v) => !v)} title="为整份 PPT 添加校徽或 Logo 水印">🏷 校徽/水印</button>{watermarkMenuOpen && <><div className="picker-backdrop" onClick={() => setWatermarkMenuOpen(false)} /><div className="watermark-pop"><div className="watermark-pop-title">整份 PPT 校徽 / 水印</div><div className="watermark-pos-grid"><button type="button" className={deckWatermark?.position === 'top-right' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'top-right', opacity: 0.9, auto_invert: true })}>右上角校徽</button><button type="button" className={deckWatermark?.position === 'bottom-left' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'bottom-left', opacity: 0.8, auto_invert: true })}>左下角页脚</button><button type="button" className={deckWatermark?.position === 'center' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'center', opacity: 0.14, auto_invert: true })}>居中淡水印</button><button type="button" className={!deckWatermark ? 'active' : ''} onClick={() => { applyWatermark(null); setWatermarkMenuOpen(false); }}>关闭水印</button></div><div className="watermark-actions"><button type="button" className="primary" onClick={() => { applyWatermark({ enabled: true, src: DEFAULT_SCHOOL_LOGO_URL, position: deckWatermark?.position ?? 'top-right', opacity: deckWatermark?.position === 'center' ? 0.14 : 0.9, auto_invert: true }); setWatermarkMenuOpen(false); }}>广州应科校徽</button><button type="button" onClick={() => watermarkInputRef.current?.click()}>上传图片</button></div></div></>}</div></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
             <div className="canvas-area">
               <div className="canvas-stage-wrap" style={{ transform: `scale(${zoom / 100})` }}><div className={`canvas-stage ${selectMode ? 'is-selecting' : ''} ${editing && !selectMode ? 'is-editing' : ''}`} ref={stageRef} style={backgroundStyle(slide.background)} onPointerDown={selectMode ? startRegionSelect : editing ? () => setSelectedElementId(null) : undefined} onPointerMove={selectMode ? moveRegionSelect : editing ? moveDrag : undefined} onPointerUp={selectMode ? endRegionSelect : endDrag} onPointerLeave={endDrag}>
                 {!editing && currentRichHtml
                   ? <RichSlideFrame html={currentRichHtml} />
                   : slide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, slide, { selected: !selectMode && element.id === selectedElementId, interactive: editing && !selectMode, onPointerDown: startDrag }))}
                 <WatermarkOverlay watermark={deckWatermark} bgColor={slide.background.color} />
+                {selectMode && <div className="region-capture-layer" />}
                 {regionRect && <div className="region-rect" style={{ left: `${regionRect.x * 100}%`, top: `${regionRect.y * 100}%`, width: `${regionRect.w * 100}%`, height: `${regionRect.h * 100}%` }} />}
+                {!regionRect && regionHint && <div className="region-rect is-pinned" style={{ left: `${(regionHint.x / slide.width) * 100}%`, top: `${(regionHint.y / slide.height) * 100}%`, width: `${(regionHint.w / slide.width) * 100}%`, height: `${(regionHint.h / slide.height) * 100}%` }} />}
               </div><div className="canvas-meta"><span>16:9 · {slide.width.toFixed(3)} × {slide.height.toFixed(1)} in</span><span>页面 {deck.slides.findIndex((item) => item.id === slide.id) + 1} / {deck.slides.length}</span></div></div>
             </div>
             <div className="canvas-hint">{selectMode ? <><span>在画布上拖拽框选要修改的区域</span><span>·</span><span>完成后到右侧输入修改要求</span></> : highFidelityMode ? <><span className="hint-badge">高保真</span><span>PPTAgent 真实排版，视觉质量更高</span><span>·</span><span>为保证版式还原，此 Deck 不可逐元素编辑</span><span>·</span><span>修改请使用右侧 AI 助手</span></> : editing ? <><span className="hint-badge is-edit">可编辑</span><span>点击元素拖动位置</span><span>·</span><span>在右侧「元素编辑」修改文字与样式</span><span>·</span><span>Delete 删除</span></> : <><span>预览模式</span><span>·</span><span>切换到「可编辑」可直接调整元素</span><span>·</span><span>高保真版本质量更高，但生成后不可编辑</span></>}</div>

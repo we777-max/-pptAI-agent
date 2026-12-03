@@ -305,6 +305,15 @@ button:disabled { cursor: not-allowed; opacity: .62; }
 .watermark-actions { display: flex; gap: 6px; }
 .watermark-actions button { flex: 1; height: 28px; border-radius: 7px; font-size: 10.5px; border: 1px solid #e2e1ed; background: #fff; color: #4a4962; }
 .watermark-actions button.primary { border-color: #5b50e9; background: #5b50e9; color: #fff; font-weight: 600; }
+.bg-swatch-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; margin-bottom: 10px; }
+.bg-swatch { width: 100%; height: 26px; border-radius: 7px; border: 1.5px solid #d7dbe8; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.45); }
+.bg-swatch:hover { transform: scale(1.08); border-color: #5b50e9; }
+.bg-custom-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 11px; color: #5b5c72; }
+.bg-custom-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.bg-custom-row input[type="color"] { width: 28px; height: 24px; padding: 0; border: 1px solid #d8d9e8; border-radius: 6px; background: transparent; cursor: pointer; }
+.bg-custom-row button { height: 26px; padding: 0 9px; border-radius: 7px; border: 1px solid #deddf0; background: #f8f7ff; color: #5147d5; font-size: 10.5px; font-weight: 600; }
+.region-capture-layer { position: absolute; inset: 0; z-index: 20; cursor: crosshair; background: rgba(91, 80, 233, 0.03); }
+.region-rect.is-pinned { border-style: dashed; background: rgba(91, 80, 233, 0.10); pointer-events: none; }
 .attachment-chip.region-chip { border-color: #c9c2ff; background: #f1efff; }
 
 .agent-panel { min-width: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 17px; overflow: hidden; background: #fbfbfd; }
