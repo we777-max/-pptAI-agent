@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from base64 import b64encode
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -23,11 +24,13 @@ from ..models import (
     DeckVersion,
 )
 from ..services.attachments import is_image_path
+from ..services.conversation import conversation_history, prior_messages
 from ..services.image_library import ImageLibraryError, download_image, search_images
 from ..services.memory import maybe_remember_user_preference
 from ..services.renderer_client import RendererClient
 from ..slide_ir import DeckIR, SlideIR
 from .agents import ImageAttachmentInput
+from .intent import resolve_intent
 from .layout import DeckOutline, apply_visual_specs, build_deck
 from .orchestrator import MultiAgentArtifacts, MultiAgentOrchestrator
 from .provider import AgentRequest, get_agent_provider
@@ -42,74 +45,10 @@ STREAM_PAUSE_STATUSES = TERMINAL_RUN_STATUSES | {PLAN_RUN_STATUS}
 def is_chat_request(
     content: str, *, target_slide_id: str | None, deck_is_blank: bool
 ) -> bool:
-    """Return true only for non-mutating discussion about an existing deck."""
+    """Compatibility helper; ambiguous discussion defaults to chat."""
+    from .intent import fast_intent
 
-    del target_slide_id, deck_is_blank  # 提问就是提问：范围开关不改变意图性质。
-    request = content.lower()
-    # 明确的修改/生成指令永远是任务——即使是疑问句式（“换成深色背景？”）。
-    action_words = (
-        "改",
-        "修改",
-        "替换",
-        "换成",
-        "改成",
-        "删除",
-        "添加",
-        "生成",
-        "制作",
-        "做一份",
-        "创建",
-        "背景",
-        "配色",
-        "字体",
-        "插入",
-        "导出",
-        "重写",
-        "调整",
-        "变成",
-        "应用",
-        "渲染",
-    )
-    if any(word in request for word in action_words):
-        return False
-    chat_words = (
-        "?",
-        "？",
-        "为什么",
-        "怎么",
-        "什么",
-        "能否",
-        "可不可以",
-        "建议",
-        "聊",
-        "方案",
-        "解释",
-        "评价",
-        "你觉得",
-        "哪个好",
-        "你是",
-        "名字",
-        "介绍一下",
-        "吗",
-        "呢",
-    )
-    if any(word in request for word in chat_words):
-        return True
-    # 寒暄/致谢没有需求语义，永远不该触发整份重新生成。
-    greetings = (
-        "你好",
-        "您好",
-        "hello",
-        "嗨",
-        "哈喽",
-        "在吗",
-        "谢谢",
-        "感谢",
-        "辛苦",
-        "拜拜",
-        "再见",
-    )
-    return any(word in request for word in greetings)
+    return fast_intent(content, blank=deck_is_blank) not in {"plan", "apply"}
 
 
 def append_event(
@@ -201,23 +140,13 @@ def _message_for_run(session: Session, run: AgentRun) -> AgentMessage | None:
 def _history(
     session: Session, user_message: AgentMessage, limit: int
 ) -> tuple[str, ...]:
-    messages = session.scalars(
-        select(AgentMessage)
-        .where(
-            AgentMessage.session_id == user_message.session_id,
-            AgentMessage.id != user_message.id,
-        )
-        .order_by(AgentMessage.created_at.desc(), AgentMessage.id.desc())
-        .limit(max(0, limit))
-    ).all()
-    lines: list[str] = []
-    for message in reversed(messages):
-        content = message.content.strip()
-        if not content:
-            continue
-        speaker = "助手" if message.role == "assistant" else "用户"
-        lines.append(f"{speaker}：{content}")
-    return tuple(lines)
+    from ..services.conversation import prior_messages
+
+    messages = prior_messages(session, user_message)
+    return tuple(
+        f"{'助手' if message.role == 'assistant' else '用户'}：{message.content}"
+        for message in messages[-max(0, limit):] if message.content.strip()
+    ) if limit > 0 else ()
 
 
 def _attachment_context(
@@ -411,16 +340,11 @@ def _build_multi_agent_deck(
         ),
         artifacts.visual_specs,
     )
-    requested_skills = {
-        str(name)
-        for name in (run.result_json or {}).get("requested_skills", [])
-        if isinstance(name, str)
-    }
-    strict_creative = "ppt-master" in requested_skills
+    strict_creative = settings.pptagent_mode == "required"
     if settings.pptagent_mode == "off" or not artifacts.creative_sources:
         if strict_creative:
             raise PptAgentError(
-                "ppt-master 要求完整创意渲染，但本次没有生成创意页面；未写入内置模板结果"
+                "PPTAgent 创意服务未生成创意页面；未写入内置模板结果"
             )
         return fallback
 
@@ -486,6 +410,38 @@ def _build_multi_agent_deck(
     )
 
 
+def _apply_brand_logo_watermark(
+    session: Session, project_id: str | None, generated: DeckIR
+) -> DeckIR:
+    """If an enabled BrandAsset of type 'logo' with an image src exists, attach it as watermark."""
+    if generated.metadata.get("watermark"):
+        return generated
+    from ..models import BrandAsset
+
+    logo = session.scalar(
+        select(BrandAsset)
+        .where(
+            BrandAsset.asset_type == "logo",
+            BrandAsset.enabled.is_(True),
+            (BrandAsset.project_id == project_id) | (BrandAsset.project_id.is_(None)),
+        )
+        .order_by(BrandAsset.created_at.desc())
+    )
+    if not logo or not isinstance(logo.value_json, dict) or not logo.value_json.get("src"):
+        return generated
+    position = str(logo.value_json.get("position") or "top-right")
+    watermark = {
+        "enabled": True,
+        "src": str(logo.value_json["src"]),
+        "position": position,
+        "opacity": float(logo.value_json.get("opacity", 0.14 if position == "center" else 0.9)),
+        "auto_invert": bool(logo.value_json.get("auto_invert", True)),
+    }
+    return generated.model_copy(
+        update={"metadata": {**generated.metadata, "watermark": watermark}}
+    )
+
+
 def _apply_generated_deck(
     session: Session,
     run: AgentRun,
@@ -500,6 +456,7 @@ def _apply_generated_deck(
     artifacts: MultiAgentArtifacts | None = None,
 ) -> None:
     """Write the generated IR to the deck, render it, and finish the run."""
+    generated = _apply_brand_logo_watermark(session, agent_session.project_id, generated)
 
     scope_label = "当前页" if edit_scope == "slide" else "整份演示文稿"
     _progress(
@@ -683,12 +640,23 @@ def _attach_stock_images(
                 except ImageLibraryError:
                     image_path = None
             if image_path:
+                image_src = str(image_path)
+                try:
+                    if image_path.is_file():
+                        suffix = image_path.suffix.lower()
+                        mime = {
+                            ".png": "image/png",
+                            ".webp": "image/webp",
+                        }.get(suffix, "image/jpeg")
+                        image_src = f"data:{mime};base64,{b64encode(image_path.read_bytes()).decode('ascii')}"
+                except OSError:
+                    pass
                 raw["elements"].append(
                     {
                         "type": "image",
                         "id": f"stock-{slide.id}",
                         "frame": frame,
-                        "src": str(image_path),
+                        "src": image_src,
                         "fit": "cover",
                         "z_index": 3,
                     }
@@ -764,19 +732,58 @@ def run_agent(run_id: str, session: Session, settings: Settings) -> None:
         ):
             raise ValueError("目标页已不存在，请刷新演示文稿后重试")
 
+        provider = get_agent_provider(settings, session)
+        context = dict(run.result_json or {})
+        history = tuple(context.get("conversation_history") or conversation_history(
+            session, user_message, project_id=agent_session.project_id,
+            limit=settings.agent_history_messages, provider=provider,
+        ))
+        if context.get("resolve_intent"):
+            blank = not any(slide.elements for slide in current.slides)
+            run.mode = resolve_intent(user_message.content, history, blank=blank, provider=provider)
+            if run.mode != "chat":
+                from ..api.routes import _supersede_pending_plans
+                _supersede_pending_plans(session, run.session_id)
+        if run.mode == "plan":
+            user_message.target_slide_id = None
+        run.intent = run.mode
+        run.result_json = {**context, "resolve_intent": False, "conversation_history": list(history)}
+        session.commit()
+        append_event(session, run.id, "intent.resolved", {"mode": run.mode})
+
+        attachment_message = user_message
+        if run.mode != "chat":
+            # Earlier uploads belong to the brief even if the latest turn only
+            # says "generate the plan". De-duplicate by id, newest uploads last.
+            attachments = {}
+            for item in [*prior_messages(session, user_message), user_message]:
+                for attachment in item.attachments or []:
+                    if isinstance(attachment, dict):
+                        attachments[attachment.get("id") or attachment.get("name")] = attachment
+            attachment_message = AgentMessage(attachments=list(attachments.values())[-12:])
+        run.result_json = {**(run.result_json or {}), "context_attachments": attachment_message.attachments or []}
+        session.commit()
         attachment_names, attachment_texts, image_attachments = _attachment_context(
             session,
-            user_message,
+            attachment_message,
             settings.attachment_max_text_chars,
         )
         request = AgentRequest(
             prompt=user_message.content,
             attachment_names=attachment_names,
             attachment_texts=attachment_texts,
-            history=_history(session, user_message, settings.agent_history_messages),
+            history=history,
             target_slide_id=user_message.target_slide_id,
         )
-        provider = get_agent_provider(settings, session)
+
+        # Current-session preferences are useful even when "generate" has no
+        # keyword overlap with them. Never retrieve another session's facts.
+        from ..models import AgentMemory
+        preferences = session.scalars(select(AgentMemory).where(
+            AgentMemory.session_id == run.session_id,
+            AgentMemory.memory_type == "preference",
+        ).order_by(AgentMemory.updated_at.desc()).limit(settings.memory_top_k)).all()
+        request = replace(request, memory_context=tuple(item.content for item in preferences))
 
         if run.mode == "chat":
             _progress(session, run, "chat", "running", "正在理解你的问题")
@@ -1053,16 +1060,16 @@ def apply_agent_plan(run_id: str, session: Session, settings: Settings) -> None:
         if settings.agent_architecture == "multi":
             attachment_names, attachment_texts, image_attachments = _attachment_context(
                 session,
-                user_message,
+                AgentMessage(attachments=(run.result_json or {}).get("context_attachments", user_message.attachments)),
                 settings.attachment_max_text_chars,
             )
             request = AgentRequest(
                 prompt=user_message.content,
                 attachment_names=attachment_names,
                 attachment_texts=attachment_texts,
-                history=_history(
+                history=tuple((run.result_json or {}).get("conversation_history") or _history(
                     session, user_message, settings.agent_history_messages
-                ),
+                )),
                 target_slide_id=None,
             )
             provider = get_agent_provider(settings, session)
@@ -1107,6 +1114,14 @@ def apply_agent_plan(run_id: str, session: Session, settings: Settings) -> None:
                         ],
                     }
                 }
+            )
+            generated = _attach_stock_images(
+                session,
+                run.id,
+                settings,
+                generated,
+                artifacts.outline,
+                artifacts.visual_specs,
             )
             generated = _apply_requested_image_background(
                 session,

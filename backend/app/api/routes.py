@@ -21,17 +21,17 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from ..agent.design_language import template_catalog
+from ..agent.intent import fast_intent
 from ..agent.service import (
     PLAN_RUN_STATUS,
     STREAM_PAUSE_STATUSES,
     TERMINAL_RUN_STATUSES,
     append_event,
     apply_agent_plan,
-    is_chat_request,
     run_agent,
 )
 from ..clock import utcnow
-from ..agent.design_language import template_catalog
 from ..config import Settings, get_settings
 from ..db import SessionLocal, get_session
 from ..integrations.pptagent import PptAgentClient, PptAgentError
@@ -580,15 +580,12 @@ def send_agent_message(
                 status_code=422, detail=f"unknown attachment ids: {', '.join(missing)}"
             )
 
-    # 新指令会作废尚未确认的旧方案，避免同一会话里堆着两个待确认 run。
-    _supersede_pending_plans(session, agent_session.id)
-    # 空白 deck 的第一次创作先出方案；已有内容可先讨论，不会改动画布。
+    # 模糊表达由后台结合会话记忆交给模型判断。
     blank = _deck_is_blank(deck.ir_json)
-    run_mode = "plan" if payload.target_slide_id is None and blank else "apply"
-    if is_chat_request(
-        payload.content, target_slide_id=payload.target_slide_id, deck_is_blank=blank
-    ):
-        run_mode = "chat"
+    initial_intent = fast_intent(payload.content, blank=blank)
+    run_mode = initial_intent or "chat"
+    if initial_intent in {"plan", "apply"}:
+        _supersede_pending_plans(session, agent_session.id)
 
     message = AgentMessage(
         session_id=agent_session.id,
@@ -600,7 +597,7 @@ def send_agent_message(
     )
     session.add(message)
     session.flush()
-    run_context: dict = {}
+    run_context: dict = {"resolve_intent": True} if initial_intent is None else {}
     if requested_skills:
         run_context["requested_skills"] = requested_skills
     if style_template:
@@ -749,7 +746,7 @@ def confirm_agent_run(
         raise HTTPException(status_code=409, detail="run has no plan to confirm")
     if run.status in {"queued", "running", "completed"}:
         return run
-    if run.status != PLAN_RUN_STATUS:
+    if run.status not in {PLAN_RUN_STATUS, "failed"}:
         raise HTTPException(
             status_code=409, detail=f"run is {run.status}, cannot confirm"
         )
@@ -758,6 +755,7 @@ def confirm_agent_run(
 
     run.status = "queued"
     run.current_step = "queued"
+    run.error = None
     run.heartbeat_at = utcnow()
     agent_session = session.get(AgentSession, run.session_id)
     if agent_session:
@@ -1385,3 +1383,11 @@ def test_model_provider(
     if not (config.model or "").strip():
         raise HTTPException(status_code=422, detail="请先填写模型名称")
     return test_provider_connection(config.base_url, config.api_key.strip(), config.model.strip())
+
+
+@router.get("/assets/school-logo")
+def get_school_logo(settings: Settings = Depends(get_settings)) -> FileResponse:
+    logo_path = Path(settings.output_dir) / "assets" / "school_logo.png"
+    if not logo_path.is_file():
+        raise HTTPException(status_code=404, detail="school logo not found")
+    return FileResponse(path=logo_path, media_type="image/png", filename="school_logo.png")

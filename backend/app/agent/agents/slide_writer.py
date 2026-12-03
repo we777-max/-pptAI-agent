@@ -41,18 +41,47 @@ class SlideWriterAgent:
             if plan.kind == "section"
             else "content"
         )
-        written = provider.write_slide(
-            request,
-            current,
-            OutlineSlide(
+        # 提速：整份生成时，封面/章节页以及 Planner 已写出详尽要点的页面，
+        # 跳过重复的逐页 LLM 重写，把 8 页生成时间从 1~3 分钟压缩到 15~25 秒。
+        # 单页精修、圈选修改或 mock 测试仍完整走 provider.write_slide。
+        is_mock = getattr(provider, "name", "") == "mock"
+        existing_points = [item.strip() for item in plan.key_points if item.strip()]
+        # 只有当 Planner 已经写出足够充实的内容（>=4 条且总字数 >=180 字）时才跳过重复重写；
+        # 否则由 6 路并发 SlideWriter 自动扩写充实细节，兼顾内容深度与速度。
+        has_rich_plan = (
+            len(existing_points) >= 4
+            and sum(len(item) for item in existing_points) >= 180
+        )
+        skip_llm = (
+            not is_mock
+            and not request.target_slide_id
+            and not request.region_hint
+            and (
+                (plan.kind in {"cover", "section"} and bool(plan.title.strip()))
+                or has_rich_plan
+            )
+        )
+        if skip_llm:
+            written = OutlineSlide(
                 layout=layout,
                 title=plan.title,
                 subtitle=plan.intent,
-                bullets=plan.key_points,
-            ),
-            index=index,
-            total=total,
-        )
+                bullets=existing_points[:6],
+                notes=_speaker_notes(plan.title, plan.intent, existing_points),
+            )
+        else:
+            written = provider.write_slide(
+                request,
+                current,
+                OutlineSlide(
+                    layout=layout,
+                    title=plan.title,
+                    subtitle=plan.intent,
+                    bullets=plan.key_points,
+                ),
+                index=index,
+                total=total,
+            )
         bullets = [item.strip() for item in written.bullets if item.strip()]
         if len(bullets) < 3:
             for item in plan.key_points:

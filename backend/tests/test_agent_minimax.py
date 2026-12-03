@@ -90,6 +90,26 @@ def test_minimax_provider_sends_json_mode_when_enabled():
     assert captured["payload"]["response_format"] == {"type": "json_object"}
 
 
+def test_intent_model_receives_history_and_uses_provider_json_setting():
+    captured = {}
+    provider = MiniMaxAgentProvider(settings(minimax_api_key='test-key'), transport=mock_transport(
+        captured, {'choices': [{'message': {'content': '```json\n{"intent":"plan"}\n```'}}]}))
+    assert provider.classify_intent('开始吧', ('用户：受众是投资人，10页',), blank=True) == 'plan'
+    assert '投资人' in captured['payload']['messages'][1]['content']
+    assert 'response_format' not in captured['payload']
+
+
+def test_summary_preserves_previous_memory_and_chat_keeps_summary():
+    captured = {}
+    provider = MiniMaxAgentProvider(settings(minimax_api_key='test-key'), transport=mock_transport(
+        captured, {'choices': [{'message': {'content': '受众投资人，最新页数8页'}}]}))
+    assert '8页' in provider.summarize_conversation('受众投资人，10页', ('用户：改为8页',))
+    assert '10页' in captured['payload']['messages'][1]['content']
+    request = AgentRequest(prompt='生成方案', history=('早期记忆：投资人',) + tuple(f'用户：消息{i}' for i in range(12)))
+    assert '早期记忆：投资人' in provider._chat_messages(request, empty_deck())[1]['content']
+    assert '早期记忆：投资人' in provider._messages(request, empty_deck())[1]['content']
+
+
 def test_prompt_includes_history_attachments_and_target_slide():
     captured: dict = {}
     provider = MiniMaxAgentProvider(settings(minimax_api_key="test-key"), transport=mock_transport(captured))

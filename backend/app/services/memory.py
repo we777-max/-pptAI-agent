@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from sqlalchemy import or_, select
+import hashlib
+
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ..clock import utcnow
@@ -52,12 +54,12 @@ def search_memories(
     limit: int = 5,
 ) -> list[dict]:
     statement = select(AgentMemory)
-    scopes = [AgentMemory.project_id.is_(None)]
+    scopes = [and_(AgentMemory.project_id.is_(None), AgentMemory.session_id.is_(None))]
     if project_id:
-        scopes.append(AgentMemory.project_id == project_id)
+        scopes.append(and_(AgentMemory.project_id == project_id, AgentMemory.session_id.is_(None)))
     if session_id:
         scopes.append(AgentMemory.session_id == session_id)
-    statement = statement.where(or_(*scopes))
+    statement = statement.where(or_(*scopes), AgentMemory.memory_type != "conversation_summary")
     query_terms = set(tokenize(query))
     results: list[tuple[float, AgentMemory]] = []
     for memory in session.scalars(statement).all():
@@ -109,7 +111,7 @@ def maybe_remember_user_preference(
     if not any(marker in text for marker in markers):
         return None
     normalized = " ".join(text.strip().split())[:2000]
-    key = f"user-preference-{abs(hash(normalized)) % 10_000_000}"
+    key = f"user-preference-{hashlib.sha256(normalized.encode()).hexdigest()[:20]}"
     return write_memory(
         session,
         key=key,

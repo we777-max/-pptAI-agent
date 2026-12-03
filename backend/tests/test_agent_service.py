@@ -7,6 +7,7 @@ from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
+from app.agent.provider import MockAgentProvider
 from app.agent.service import apply_agent_plan, recover_stale_runs, run_agent
 from app.api.routes import (
     PPTX_MEDIA_TYPE,
@@ -19,6 +20,7 @@ from app.api.routes import (
 from app.clock import utcnow
 from app.models import (
     AgentEvent,
+    AgentMemory,
     AgentMessage,
     AgentRun,
     AgentSession,
@@ -27,7 +29,83 @@ from app.models import (
     Project,
 )
 from app.schemas import AgentMessageCreate
+from app.services.conversation import conversation_history
+from app.services.memory import search_memories, write_memory
 from app.slide_ir import DeckIR
+
+
+def test_chat_preserves_pending_plan_and_blank_canvas(db_session, test_settings):
+    _, deck, agent_session, pending, _ = _seed(db_session, target_slide_id=None, mode='plan', blank=True)
+    run_agent(pending.id, db_session, test_settings)
+    before = deck.ir_json
+    chat = send_agent_message(agent_session.id, AgentMessageCreate(content='你好'),
+                              BackgroundTasks(), db_session, test_settings)
+    run_agent(chat.id, db_session, test_settings)
+    assert chat.mode == 'chat' and chat.status == 'completed'
+    assert pending.status == 'awaiting_confirmation'
+    assert deck.ir_json == before and deck.pptx_path is None
+
+
+def test_plan_integrates_old_requirements_attachments_and_excludes_future(db_session, test_settings, monkeypatch):
+    _, _, agent_session, run, attachment = _seed(db_session, target_slide_id=None, mode='plan', blank=True)
+    current = db_session.scalar(select(AgentMessage).where(AgentMessage.session_id == agent_session.id))
+    current.content = '根据前面的聊天生成PPT方案'
+    current.attachments = []
+    run.input_message_id = current.id
+    for index in range(18):
+        db_session.add(AgentMessage(session_id=agent_session.id, role='user',
+            content='主题是教育产品，受众是投资人，10页，蓝色商务风' if index == 0 else f'补充需求{index}',
+            attachments=[{'id': attachment.id, 'name': attachment.filename}] if index == 0 else [],
+            created_at=current.created_at - timedelta(seconds=30-index)))
+    db_session.add(AgentMessage(session_id=agent_session.id, role='user', content='未来消息不得读取',
+                               created_at=current.created_at + timedelta(seconds=10)))
+    db_session.commit()
+    requests = []
+    class Provider(MockAgentProvider):
+        def plan(self, request, current):
+            requests.append(request)
+            return super().plan(request, current)
+    monkeypatch.setattr('app.agent.service.get_agent_provider', lambda *args: Provider())
+    settings = test_settings.model_copy(update={'agent_architecture': 'single', 'agent_history_messages': 4})
+    run_agent(run.id, db_session, settings)
+    assert run.status == 'awaiting_confirmation'
+    assert '受众是投资人' in '\n'.join(requests[0].history)
+    assert '未来消息' not in '\n'.join(requests[0].history)
+    assert '季度目标' in '\n'.join(requests[0].attachment_texts)
+    assert db_session.scalar(select(AgentMemory).where(AgentMemory.memory_type == 'conversation_summary'))
+
+
+def test_summary_is_incremental_and_cached(db_session):
+    project, _, agent_session, _, _ = _seed(db_session)
+    current = db_session.scalar(select(AgentMessage).where(AgentMessage.session_id == agent_session.id))
+    for index in range(5):
+        db_session.add(AgentMessage(session_id=agent_session.id, role='user', content=f'要求{index}',
+                                   created_at=current.created_at - timedelta(seconds=10-index)))
+    db_session.commit()
+    calls = []
+    class Summarizer:
+        def summarize_conversation(self, previous, messages):
+            calls.append(messages)
+            return previous + '\n' + '\n'.join(messages)
+    provider = Summarizer()
+    args = {'project_id': project.id, 'limit': 2, 'provider': provider}
+    first = conversation_history(db_session, current, **args)
+    assert conversation_history(db_session, current, **args) == first
+    assert len(calls) == 1
+    next_message = AgentMessage(session_id=agent_session.id, role='user', content='下一轮',
+                                created_at=current.created_at + timedelta(seconds=1))
+    db_session.add(next_message)
+    db_session.commit()
+    conversation_history(db_session, next_message, **args)
+    assert len(calls) == 2 and len(calls[-1]) == 1
+
+
+def test_session_memory_does_not_leak_between_chats(db_session):
+    write_memory(db_session, key='private', content='蓝色偏好', project_id='p', session_id='other')
+    write_memory(db_session, key='global-with-session', content='蓝色秘密', session_id='other')
+    write_memory(db_session, key='shared', content='蓝色品牌', project_id='p')
+    hits = search_memories(db_session, '蓝色', project_id='p', session_id='current')
+    assert [hit['title'] for hit in hits] == ['shared']
 
 
 def _seed(

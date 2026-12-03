@@ -273,10 +273,13 @@ def inspect_request(context: ToolContext, _: EmptyInput) -> PayloadOutput:
             "不死板",
         )
     )
-    if context.target_slide_id:
+    if context.artifacts.get("resolved_mode") == "plan":
+        intent = "create_deck"
+        scope = {"kind": "deck", "slide_ids": []}
+    elif context.target_slide_id:
         intent = "edit_slide"
         scope = {"kind": "slide", "slide_ids": [context.target_slide_id]}
-    elif _is_chat_request(request, context.deck_summary):
+    elif context.artifacts.get("resolved_mode") != "apply" and _is_chat_request(request, context.deck_summary):
         intent = "chat"
         scope = {"kind": "deck", "slide_ids": []}
     elif explicit_create:

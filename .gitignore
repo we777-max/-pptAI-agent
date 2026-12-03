@@ -30,6 +30,7 @@ backend/data/*
 
 # 本地工具与会话目录
 .cache/
+.lan/
 .zcode/
 
 # 根目录下的二进制产物（测试导出的 PPT 等）

@@ -228,7 +228,7 @@ def test_restyle_uses_existing_content_without_writer_tasks(db_session, test_set
     }
     db_session.refresh(deck)
     rendered = DeckIR.model_validate(deck.ir_json)
-    assert rendered.metadata["fallback_layout_engine"] == "deterministic_visual_v3"
+    assert rendered.metadata["fallback_layout_engine"] == "deterministic_visual_v4"
     assert rendered.slides[1].background.color == "#06131F"
     assert any("visual-" in element.id for element in rendered.slides[1].elements)
 

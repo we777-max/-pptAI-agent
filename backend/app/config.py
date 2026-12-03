@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     agent_history_messages: int = 12
     # 多 Agent 编排边界。single 保留兼容开关；multi 为默认业务流程。
     agent_architecture: Literal["single", "multi"] = "multi"
-    agent_max_parallel_writers: int = 3
+    agent_max_parallel_writers: int = 6
     agent_max_parallel_designers: int = 2
     agent_review_max_rounds: int = 1
     agent_task_max_attempts: int = 2
@@ -94,6 +94,10 @@ class Settings(BaseSettings):
 
     # 逗号分隔的跨域来源；留空时使用本地开发默认值，部署到服务器时填真实域名。
     cors_origins: str = ""
+    # 对外开放接口 (/api/v1/open/* 和 /mcp) 的可选访问密钥；留空表示局域网/本地免鉴权。
+    external_api_key: str | None = None
+    # 对外返回下载链接时的基础地址（如 http://172.30.39.107:3000 或 https://ppt.example.com）；留空则自动从请求头推断。
+    public_base_url: str = ""
 
     # 同时加载 backend/.env 和当前工作目录的 .env；后者优先，系统环境变量优先级最高。
     model_config = SettingsConfigDict(

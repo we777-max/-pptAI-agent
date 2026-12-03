@@ -80,7 +80,8 @@ class VisualDirectorAgent:
             tools.execute(self.role, "invoke_skill", {"name": skill["name"]})
         # 显式 @模板 的 id 优先于大纲默认值；select_style_profile 对命名 hint 有 +8 权重。
         effective_hint = (
-            getattr(tools.context.request, "style_template", None)
+            tools.context.style_template
+            or getattr(tools.context.request, "style_template", None)
             or outline.theme_hint
         )
         profile = select_style_profile(
@@ -116,6 +117,9 @@ class VisualDirectorAgent:
                 previous_template,
                 templates,
                 has_images=bool(usable_images),
+                title=content.title,
+                subtitle=content.subtitle,
+                bullets=bullets,
             )
             if fit["overloaded"] and template == "bullets":
                 template = "two_column"
@@ -177,6 +181,11 @@ class VisualDirectorAgent:
         return specs
 
 
+_METRIC_SIGNAL = re.compile(
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|倍|x|X|万|亿|小时|万元|亿元|家)"
+)
+
+
 def _select_template(
     kind: str,
     block_kinds: set[str],
@@ -185,9 +194,26 @@ def _select_template(
     templates: set[str],
     *,
     has_images: bool,
+    title: str = "",
+    subtitle: str = "",
+    bullets: list[str] | None = None,
 ) -> str:
-    if "stat" in block_kinds or "chart" in block_kinds:
+    if kind in {"cover", "section"} and kind in templates:
+        return kind
+    heading_text = f"{title} {subtitle}".lower()
+    bullet_list = bullets or []
+    metric_hits = sum(1 for item in bullet_list if _METRIC_SIGNAL.search(item))
+
+    if "stat" in block_kinds or "chart" in block_kinds or metric_hits >= 2:
         candidate = "stat"
+    elif any(w in heading_text for w in ("对比", "vs", "差异", "传统", "矩阵")) or any(
+        "vs" in b.lower() or "传统" in b for b in bullet_list[:2]
+    ):
+        candidate = "two_column"
+    elif any(w in heading_text for w in ("路线图", "时间线", "阶段", "里程碑", "演进", "roadmap", "步骤")) or (
+        sum(1 for b in bullet_list if re.search(r"(?:q[1-4]|第[一二三四1-4]步|阶段)", b.lower())) >= 2
+    ):
+        candidate = "timeline"
     elif "image" in block_kinds:
         candidate = "image_text"
     elif kind in templates:
@@ -195,7 +221,12 @@ def _select_template(
     else:
         rhythm = ["bullets", "two_column", "image_text" if has_images else "timeline"]
         candidate = rhythm[index % len(rhythm)]
-    if candidate == previous:
+
+    explicit_semantic = candidate in {"stat", "two_column", "timeline"} and (
+        metric_hits >= 2
+        or any(w in heading_text for w in ("对比", "vs", "路线图", "时间线", "阶段", "里程碑"))
+    )
+    if candidate == previous and not explicit_semantic:
         alternatives = [
             item
             for item in ("two_column", "image_text", "timeline", "bullets")
@@ -230,7 +261,17 @@ def _composition_for(
             "stat": "data_story",
             "timeline": "process_flow",
             "image_text": "hero_visual" if has_images else "asymmetric_grid",
-        }.get(template, profile.compositions[index % len(profile.compositions)])
+        }.get(
+            template,
+            next(
+                (
+                    c
+                    for c in profile.compositions
+                    if c not in {"data_story", "process_flow", "comparison_matrix", previous}
+                ),
+                profile.compositions[index % len(profile.compositions)],
+            ),
+        )
     if preferred == previous:
         preferred = next(
             (item for item in profile.compositions if item != previous),

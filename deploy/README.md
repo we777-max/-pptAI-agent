@@ -1,5 +1,19 @@
 # Deckly PPT Agent 部署手册
 
+## Windows 局域网部署
+
+在项目根目录双击 `start-lan.cmd`（或执行 `powershell -ExecutionPolicy Bypass -File .\start-lan.ps1`）。脚本构建前端并在后台启动单端口服务，默认端口 3000；页面、API、SSE、上传和下载共用同一地址，其他设备无需安装依赖。复用 `backend/.env`、现有数据库、模型配置及产物目录。
+
+同一 Wi-Fi 的设备在浏览器打开 `http://本机Wi-Fi的IPv4地址:3000`。启动脚本会打印地址，也可通过 `ipconfig` 查看。电脑需保持开机并连接该网络；关闭终端不影响服务，重启电脑后需要重新运行脚本。
+
+首次使用，在管理员 PowerShell 中运行 `powershell -ExecutionPolicy Bypass -File .\deploy\allow-lan.ps1`。只允许 WLAN 本地子网访问 TCP 3000，不更改整个防火墙；有线网络可用 `-InterfaceAlias '以太网'` 指定实际网卡名。自定义端口时启动和防火墙脚本均需传 `-Port`。删除规则可执行 `Remove-NetFirewallRule -Name Deckly-LAN-3000`。
+
+停止：`powershell -ExecutionPolicy Bypass -File .\stop-lan.ps1`。重新构建并启动：再次运行 `start-lan.cmd`；仅重启现有构建可传 `-SkipBuild`。日志位于 `.lan/server.log` 和 `.lan/server-error.log`。
+
+这是共享工作区，访问者共用项目数据和模型额度。若页面在本机可访问、其他同网设备打不开，请检查 Wi-Fi 是否启用了客户端隔离或访客网络隔离。
+
+以下为 Linux 服务器部署说明。
+
 目标形态：**一台 Linux 服务器（Ubuntu 22.04+）+ nginx 同源部署**——前端静态文件和后端 API 走同一个域名，无跨域问题，SSE 流式输出就绪。
 
 ```

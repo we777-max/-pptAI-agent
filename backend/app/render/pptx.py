@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import logging
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 
 import httpx
 from PIL import Image
@@ -51,6 +55,119 @@ _ANCHORS = {
 }
 
 
+def _find_headless_browser() -> Path | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    candidates = (
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/chromium"),
+        Path("/usr/bin/chromium-browser"),
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _watermark_html_snippet(watermark: dict, bg_color: str) -> str:
+    src = str(watermark.get("src") or "").strip()
+    if not src:
+        return ""
+    if src.endswith("/api/v1/assets/school-logo") or src == "/api/v1/assets/school-logo":
+        from ..config import get_settings
+
+        logo_path = Path(get_settings().output_dir) / "assets" / "school_logo.png"
+        if not logo_path.is_file():
+            return ""
+        src = f"data:image/png;base64,{base64.b64encode(logo_path.read_bytes()).decode('ascii')}"
+    position = str(watermark.get("position") or "top-right")
+    opacity = max(0.05, min(1.0, float(watermark.get("opacity", 0.14 if position == "center" else 0.9))))
+    auto_invert = bool(watermark.get("auto_invert", True))
+    invert_css = "filter:brightness(0) invert(1);" if (auto_invert and _is_dark_hex(bg_color)) else ""
+    if position == "center":
+        pos_css = "top:50%;left:50%;width:56%;transform:translate(-50%,-50%) rotate(-12deg);z-index:1;"
+    elif position == "bottom-left":
+        pos_css = "bottom:3.6%;left:4.2%;width:16.5%;z-index:20;"
+    else:
+        pos_css = "top:3.8%;right:4.2%;width:18%;z-index:20;"
+    return (
+        f'<div style="position:absolute;pointer-events:none;opacity:{opacity:.2f};{pos_css}">'
+        f'<img src="{src}" alt="" style="display:block;width:100%;height:auto;{invert_css}" /></div>'
+    )
+
+
+def _render_rich_html_slides(
+    browser: Path, slides: list[SlideIR], watermark: dict | None
+) -> dict[int, bytes]:
+    """Render slides that have metadata['rich_html'] to 2x Retina (2560x1440) PNGs."""
+    targets: list[tuple[int, str]] = []
+    has_wm = isinstance(watermark, dict) and watermark.get("enabled") and watermark.get("src")
+    for idx, slide_ir in enumerate(slides):
+        html = (slide_ir.metadata or {}).get("rich_html")
+        if not isinstance(html, str) or not html.strip():
+            continue
+        if has_wm and watermark is not None:
+            snippet = _watermark_html_snippet(watermark, slide_ir.background.color)
+            if snippet:
+                if "</div></body>" in html:
+                    html = html.replace("</div></body>", f"{snippet}</div></body>", 1)
+                elif "</body>" in html:
+                    html = html.replace("</body>", f"{snippet}</body>", 1)
+        targets.append((idx, html))
+
+    if not targets:
+        return {}
+
+    rendered: dict[int, bytes] = {}
+    with tempfile.TemporaryDirectory(prefix="deckly-rich-pptx-") as tmp:
+        tmp_dir = Path(tmp)
+
+        def capture(item: tuple[int, str]) -> tuple[int, bytes | None]:
+            idx, html = item
+            html_file = tmp_dir / f"slide-{idx}.html"
+            png_file = tmp_dir / f"slide-{idx}.png"
+            profile_dir = tmp_dir / f"prof-{idx}"
+            html_file.write_text(html, encoding="utf-8")
+            cmd = [
+                str(browser),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--hide-scrollbars",
+                "--window-size=1280,720",
+                "--force-device-scale-factor=2",
+                f"--user-data-dir={profile_dir}",
+                f"--screenshot={png_file}",
+                html_file.as_uri(),
+            ]
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                    check=True,
+                )
+                if png_file.is_file() and png_file.stat().st_size > 1000:
+                    return idx, png_file.read_bytes()
+            except Exception as exc:
+                logger.warning("Headless rich HTML capture failed for slide %s: %s", idx, exc)
+            return idx, None
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            for idx, data in pool.map(capture, targets):
+                if data:
+                    rendered[idx] = data
+    return rendered
+
+
 def render_deck_to_pptx(deck: DeckIR, output_path: Path) -> int:
     """Write ``deck`` to ``output_path`` and return the number of slides."""
 
@@ -59,16 +176,38 @@ def render_deck_to_pptx(deck: DeckIR, output_path: Path) -> int:
     presentation.slide_width = Inches(first.width)
     presentation.slide_height = Inches(first.height)
 
-    for slide_ir in deck.slides:
+    watermark = deck.metadata.get("watermark") if isinstance(deck.metadata, dict) else None
+    has_watermark = isinstance(watermark, dict) and watermark.get("enabled") and watermark.get("src")
+    watermark_pos = str(watermark.get("position") or "top-right") if has_watermark else ""
+
+    browser = _find_headless_browser()
+    rich_pngs = _render_rich_html_slides(browser, deck.slides, watermark) if browser else {}
+
+    for idx, slide_ir in enumerate(deck.slides):
         slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-        _apply_background(slide, slide_ir)
-        for element in sorted(slide_ir.elements, key=lambda item: item.z_index):
-            if isinstance(element, TextElement):
-                _add_text(slide, element)
-            elif isinstance(element, ShapeElement):
-                _add_shape(slide, element)
-            elif isinstance(element, ImageElement):
-                _add_image(slide, element)
+        if idx in rich_pngs:
+            # 1:1 高颜值像素级还原网页视图（含渐变、毛玻璃、SVG 图标/图表、校徽与斜排淡水印）。
+            picture = slide.shapes.add_picture(
+                io.BytesIO(rich_pngs[idx]),
+                Inches(0),
+                Inches(0),
+                Inches(slide_ir.width),
+                Inches(slide_ir.height),
+            )
+            _disable_shadow(picture)
+        else:
+            _apply_background(slide, slide_ir)
+            if has_watermark and watermark_pos == "center":
+                _apply_watermark(slide, slide_ir, watermark)
+            for element in sorted(slide_ir.elements, key=lambda item: item.z_index):
+                if isinstance(element, TextElement):
+                    _add_text(slide, element)
+                elif isinstance(element, ShapeElement):
+                    _add_shape(slide, element)
+                elif isinstance(element, ImageElement):
+                    _add_image(slide, element)
+            if has_watermark and watermark_pos != "center":
+                _apply_watermark(slide, slide_ir, watermark)
         if slide_ir.notes:
             slide.notes_slide.notes_text_frame.text = slide_ir.notes
 
@@ -114,6 +253,7 @@ def _add_text(slide, element: TextElement) -> None:
 
     paragraph = text_frame.paragraphs[0]
     paragraph.alignment = _ALIGNMENTS[element.style.align]
+    paragraph.line_spacing = 1.25
     for index, line in enumerate(str(element.text).split("\n")):
         if index > 0:
             paragraph.add_line_break()
@@ -237,9 +377,26 @@ def _load_image(src: str) -> tuple[io.BytesIO, int, int]:
     return io.BytesIO(raw), width, height
 
 
+_PPTX_FONT_FALLBACKS = {
+    "noto serif cjk sc": "Microsoft YaHei",
+    "source han serif sc": "Microsoft YaHei",
+    "noto sans cjk sc": "Microsoft YaHei",
+    "source han sans sc": "Microsoft YaHei",
+    "pingfang sc": "Microsoft YaHei",
+}
+
+
+def _safe_pptx_font(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean:
+        return "Microsoft YaHei"
+    return _PPTX_FONT_FALLBACKS.get(clean.lower(), clean)
+
+
 def _style_run(run, style: TextStyle) -> None:
     font = run.font
-    font.name = style.font_family
+    safe_font = _safe_pptx_font(style.font_family)
+    font.name = safe_font
     font.size = Pt(style.font_size)
     font.bold = style.bold
     font.italic = style.italic
@@ -250,7 +407,7 @@ def _style_run(run, style: TextStyle) -> None:
     if east_asian is None:
         east_asian = r_pr.makeelement(qn("a:ea"), {})
         r_pr.append(east_asian)
-    east_asian.set("typeface", style.font_family)
+    east_asian.set("typeface", safe_font)
 
 
 def _set_shape_transparency(shape, transparency: int) -> None:
@@ -287,6 +444,76 @@ def _disable_shadow(shape) -> None:
         shape.shadow.inherit = False
     except Exception:
         pass
+
+
+def _is_dark_hex(color: str) -> bool:
+    value = color.lstrip("#")
+    if len(value) == 3:
+        value = "".join(c * 2 for c in value)
+    if len(value) != 6:
+        return False
+    r, g, b = int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 130
+
+
+def _apply_watermark(slide, slide_ir: SlideIR, watermark: dict) -> None:
+    """Stamp a logo/watermark image onto the slide with opacity and dark-bg auto-invert."""
+    src = str(watermark.get("src") or "").strip()
+    if not src:
+        return
+    if src.endswith("/api/v1/assets/school-logo") or src == "/api/v1/assets/school-logo":
+        from ..config import get_settings
+
+        logo_path = Path(get_settings().output_dir) / "assets" / "school_logo.png"
+        if not logo_path.is_file():
+            return
+        src = str(logo_path)
+    try:
+        raw_stream, img_w, img_h = _load_image(src)
+    except Exception as exc:
+        logger.warning("Skipping watermark %s: %s", src[:80], exc)
+        return
+
+    position = str(watermark.get("position") or "top-right")
+    opacity = float(watermark.get("opacity", 0.85 if position != "center" else 0.12))
+    opacity = max(0.05, min(1.0, opacity))
+    auto_invert = bool(watermark.get("auto_invert", True))
+    invert = auto_invert and _is_dark_hex(slide_ir.background.color)
+
+    with Image.open(raw_stream) as im:
+        rgba = im.convert("RGBA")
+        r_ch, g_ch, b_ch, a_ch = rgba.split()
+        if invert:
+            from PIL import ImageOps
+
+            r_ch = ImageOps.invert(r_ch)
+            g_ch = ImageOps.invert(g_ch)
+            b_ch = ImageOps.invert(b_ch)
+        if opacity < 0.99:
+            a_ch = a_ch.point(lambda p: int(p * opacity))
+        processed = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+        out = io.BytesIO()
+        processed.save(out, format="PNG")
+        out.seek(0)
+
+    ratio = img_w / max(1, img_h)
+    if position == "center":
+        draw_w = min(slide_ir.width * 0.58, 7.6)
+        draw_h = draw_w / ratio
+        x = (slide_ir.width - draw_w) / 2
+        y = (slide_ir.height - draw_h) / 2
+    elif position == "bottom-left":
+        draw_w = 2.15
+        draw_h = draw_w / ratio
+        x = 0.55
+        y = slide_ir.height - draw_h - 0.28
+    else:  # top-right
+        draw_w = 2.35
+        draw_h = draw_w / ratio
+        x = slide_ir.width - draw_w - 0.55
+        y = 0.28
+    picture = slide.shapes.add_picture(out, Inches(x), Inches(y), Inches(draw_w), Inches(draw_h))
+    _disable_shadow(picture)
 
 
 def _rgb(color: str) -> RGBColor:

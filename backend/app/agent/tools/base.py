@@ -31,6 +31,7 @@ class ToolContext:
     # Safe metadata only. File-system paths never leave the Vision Intake boundary.
     image_attachments: tuple[dict[str, str], ...] = ()
     target_slide_id: str | None = None
+    style_template: str | None = None
     retrieved_knowledge: tuple[dict[str, Any], ...] = ()
     retrieved_memories: tuple[dict[str, Any], ...] = ()
     brand_assets: tuple[dict[str, Any], ...] = ()

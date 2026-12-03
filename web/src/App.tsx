@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent } from 'react';
-import type { DeckIR, Job, SlideElement, SlideIR } from './types';
+import type { DeckIR, Frame, ImageElement, Job, ShapeElement, SlideElement, SlideIR, TextElement } from './types';
 import { confirmAgentRun, createAgentSession, createDeck, createProject, deckDownloadUrl, deleteDeck, generateDeck, getDeck, getProjectHistory, importAttachmentToKnowledge, listAgentMessages, listDeckAgentSessions, listDeckVersions, listModelProviders, listSkills, listTemplates, restoreDeckVersion, sendAgentMessage, streamAgentEvents, testModelProvider, updateDeck, updateModelProvider, uploadAttachment, waitForJob } from './api';
 import type { AgentEvent, AgentPlan, AgentSkill, AgentStreamStatus, DeckVersionInfo, ModelProviderInfo, StyleTemplate } from './api';
 import { ResourceHub, type ResourceSection } from './ResourceHub';
@@ -16,8 +16,13 @@ const ACTIVE_HISTORY_ENTRY_STORAGE_KEY = 'ppt-agent-active-history-entry-id';
 const PRESENT_BASE_WIDTH = 830;
 const PRESENT_BASE_HEIGHT = (PRESENT_BASE_WIDTH * 9) / 16;
 
+type CanvasMode = 'edit' | 'preview';
+type ImageAsset = { src: string; width: number; height: number };
+// localStorage 只有几 MB，插入的图片先按最大边长缩放再存，避免配额溢出。
+const MAX_STORED_IMAGE_BYTES = 1_200_000;
+
 type AgentMessage = { role: 'user' | 'agent'; text: string };
-type AgentAttachment = { id?: string; name: string; size: number; type: string; uploading?: boolean };
+type AgentAttachment = { localId: string; id?: string; name: string; size: number; type: string; uploading?: boolean };
 type AgentScope = 'slide' | 'deck';
 type PendingPlan = { runId: string; plan: AgentPlan; after: number; status: 'pending' | 'generating' };
 type HistoryEntry = {
@@ -271,6 +276,65 @@ function elapsedLabel(milliseconds: number): string {
   return milliseconds < 1000 ? `${Math.max(0.1, milliseconds / 1000).toFixed(1)} 秒` : `${(milliseconds / 1000).toFixed(1)} 秒`;
 }
 
+function AgentThinkingCard({
+  busy,
+  connection,
+  activity,
+  elapsedMs,
+  trace,
+  variant = 'panel',
+}: {
+  busy: boolean;
+  connection: AgentStreamStatus['state'];
+  activity: string;
+  elapsedMs: number;
+  trace: AgentTrace[];
+  variant?: 'creation' | 'panel';
+}) {
+  const [expanded, setExpanded] = useState(true);
+  useEffect(() => {
+    if (busy) setExpanded(true);
+  }, [busy]);
+
+  if (!busy && trace.length === 0) return null;
+
+  return (
+    <div className={`thinking-card ${variant === 'creation' ? 'is-creation' : ''} ${busy ? 'is-busy' : 'is-done'}`} aria-live="polite">
+      <button type="button" className="thinking-head" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
+        <span className={`thinking-dot ${busy ? 'is-pulsing' : 'is-done'} ${connection}`} />
+        <span className="thinking-title">
+          <strong>{busy ? 'AI 思考与执行中' : 'AI 思考过程已完成'}</strong>
+          <small>{busy ? activity : `共 ${trace.length} 个步骤`}</small>
+        </span>
+        <span className="thinking-time">{busy ? '用时' : '共用时'} {elapsedLabel(elapsedMs)}</span>
+        <span className={`thinking-chevron ${expanded ? 'open' : ''}`}>⌄</span>
+      </button>
+      {expanded && (
+        <div className="thinking-steps">
+          {trace.map((entry, index) => {
+            const isLatestActive = busy && index === trace.length - 1 && entry.tone !== 'success';
+            return (
+              <div className={`thinking-step ${entry.tone ?? ''} ${isLatestActive ? 'is-active' : ''}`} key={`${entry.label}-${entry.detail}-${index}`}>
+                <span className="thinking-step-icon">{entry.tone === 'success' ? '✓' : entry.tone === 'warning' ? '!' : isLatestActive ? '◌' : '•'}</span>
+                <strong className="thinking-step-label">{entry.label}</strong>
+                <span className="thinking-step-detail">{entry.detail}</span>
+                {entry.elapsedMs !== undefined && <small className="thinking-step-ms">{elapsedLabel(entry.elapsedMs)}</small>}
+              </div>
+            );
+          })}
+          {busy && trace.length === 0 && (
+            <div className="thinking-step is-active">
+              <span className="thinking-step-icon">◌</span>
+              <strong className="thinking-step-label">初始化</strong>
+              <span className="thinking-step-detail">{activity}</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentPlanCard({ plan, status, busy, onConfirm }: { plan: AgentPlan; status: 'pending' | 'generating'; busy: boolean; onConfirm: () => void }) {
   return (
     <div className="agent-plan-card">
@@ -449,6 +513,43 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// localStorage 容量有限：插入画布的图片先按最大边长缩放，再以内联 data URL 保存。
+function readImageFile(file: File, maxDimension: number): Promise<ImageAsset> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('图片读取失败'));
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : '';
+      if (!src) {
+        reject(new Error('图片读取失败'));
+        return;
+      }
+      const image = new Image();
+      image.onerror = () => reject(new Error('图片格式不支持'));
+      image.onload = () => {
+        const scale = Math.min(1, maxDimension / Math.max(image.width, image.height));
+        if (scale >= 1 && file.size <= MAX_STORED_IMAGE_BYTES) {
+          resolve({ src, width: image.width, height: image.height });
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) {
+          resolve({ src, width: image.width, height: image.height });
+          return;
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const keepAlpha = ['image/png', 'image/webp', 'image/svg+xml'].includes(file.type);
+        resolve({ src: canvas.toDataURL(keepAlpha ? 'image/png' : 'image/jpeg', 0.85), width: canvas.width, height: canvas.height });
+      };
+      image.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 function backgroundStyle(background: SlideIR['background']): CSSProperties {
   const style: CSSProperties = { backgroundColor: background.color };
   if (background.image) {
@@ -489,17 +590,30 @@ function elementStyle(element: SlideElement, slide: SlideIR): CSSProperties {
   };
 }
 
-function renderElement(element: SlideElement, slide: SlideIR, entranceDelay?: number) {
+type RenderElementOptions = {
+  entranceDelay?: number;
+  selected?: boolean;
+  interactive?: boolean;
+  onPointerDown?: (event: PointerEvent<HTMLDivElement>, element: SlideElement) => void;
+};
+
+function renderElement(element: SlideElement, slide: SlideIR, options: RenderElementOptions = {}) {
+  const { entranceDelay, selected = false, interactive = false, onPointerDown } = options;
   const baseStyle = elementStyle(element, slide);
   const entranceClass = entranceDelay !== undefined ? ' present-entrance' : '';
   const entranceStyle = entranceDelay !== undefined ? { animationDelay: `${entranceDelay}ms` } : undefined;
+  const className = `canvas-element${selected ? ' is-selected' : ''}${interactive ? ' is-editable' : ''}`;
+  const interactionProps = interactive && onPointerDown
+    ? { onPointerDown: (event: PointerEvent<HTMLDivElement>) => onPointerDown(event, element) }
+    : {};
   if (element.type === 'text') {
     const style = element.style ?? {};
     return (
       <div
         key={element.id}
-        className={`canvas-element text-element${entranceClass}`}
+        className={`${className} text-element${entranceClass}`}
         style={{ ...baseStyle, ...entranceStyle, color: style.color ?? '#111827', textAlign: style.align ?? 'left', fontWeight: style.bold ? 700 : 400, fontStyle: style.italic ? 'italic' : 'normal', fontSize: `${Math.max(11, (style.font_size ?? 24) * 0.66)}px`, fontFamily: style.font_family ?? 'Aptos' }}
+        {...interactionProps}
       >
         {element.text}
       </div>
@@ -516,12 +630,96 @@ function renderElement(element: SlideElement, slide: SlideIR, entranceDelay?: nu
       borderRadius: element.shape === 'ellipse' ? '50%' : element.shape === 'roundRect' ? '16px' : '4px',
     };
     if (element.shape === 'line') shapeStyle.borderTop = `${Math.max(1, stroke?.width ?? 2)}px solid ${stroke?.color ?? '#94A3B8'}`;
-    return <div key={element.id} className={`canvas-element shape-element${entranceClass}`} style={{ ...shapeStyle, ...entranceStyle }} />;
+    return <div key={element.id} className={`${className} shape-element${entranceClass}`} style={{ ...shapeStyle, ...entranceStyle }} {...interactionProps} />;
   }
   return (
-    <div key={element.id} className={`canvas-element image-element${entranceClass}`} style={{ ...baseStyle, ...entranceStyle }}>
+    <div key={element.id} className={`${className} image-element${entranceClass}`} style={{ ...baseStyle, ...entranceStyle }} {...interactionProps}>
       <img src={element.src} alt="" draggable={false} style={{ objectFit: element.fit === 'stretch' ? 'fill' : element.fit ?? 'contain' }} />
     </div>
+  );
+}
+
+function RichSlideFrame({ html }: { html: string }) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(0.648);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.clientWidth;
+      if (w > 0) setScale(w / 1280);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div ref={wrapRef} className="rich-slide-wrap">
+      <iframe
+        className="rich-slide-iframe"
+        srcDoc={html}
+        sandbox=""
+        title="Rich slide preview"
+        style={{ transform: `scale(${scale})` }}
+      />
+    </div>
+  );
+}
+
+type WatermarkPosition = 'top-right' | 'bottom-left' | 'center';
+type WatermarkConfig = { enabled: boolean; src: string; position: WatermarkPosition; opacity: number; auto_invert?: boolean };
+const DEFAULT_SCHOOL_LOGO_URL = `${((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '')}/api/v1/assets/school-logo`;
+
+function isDarkHex(color?: string): boolean {
+  if (!color) return false;
+  let v = color.replace('#', '');
+  if (v.length === 3) v = v.split('').map((c) => c + c).join('');
+  if (v.length !== 6) return false;
+  const r = parseInt(v.slice(0, 2), 16);
+  const g = parseInt(v.slice(2, 4), 16);
+  const b = parseInt(v.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b < 130;
+}
+
+function getDeckWatermark(deck: DeckIR): WatermarkConfig | null {
+  const raw = deck.metadata?.watermark as Partial<WatermarkConfig> | undefined;
+  if (!raw || !raw.enabled || !raw.src) return null;
+  return {
+    enabled: true,
+    src: String(raw.src),
+    position: (raw.position === 'bottom-left' || raw.position === 'center' ? raw.position : 'top-right'),
+    opacity: typeof raw.opacity === 'number' ? raw.opacity : (raw.position === 'center' ? 0.14 : 0.88),
+    auto_invert: raw.auto_invert !== false,
+  };
+}
+
+function WatermarkOverlay({ watermark, bgColor }: { watermark: WatermarkConfig | null; bgColor?: string }) {
+  if (!watermark) return null;
+  const inverted = watermark.auto_invert !== false && isDarkHex(bgColor);
+  return (
+    <div
+      className={`watermark-overlay pos-${watermark.position} ${inverted ? 'is-inverted' : ''}`}
+      style={{ opacity: watermark.opacity }}
+    >
+      <img src={watermark.src} alt="" draggable={false} />
+    </div>
+  );
+}
+
+function slideRichHtml(slide: SlideIR | undefined): string | null {
+  const value = slide?.metadata?.rich_html;
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function NumberField({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
+  return (
+    <label className="field compact-field">
+      <span>{label}</span>
+      <input type="number" step="0.1" value={Number(value.toFixed(2))} onChange={(event) => onChange(Number(event.target.value))} />
+    </label>
   );
 }
 
@@ -532,6 +730,9 @@ function App() {
   const [projectId, setProjectId] = useState<string>(() => localProjectId());
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const [selectedSlideId, setSelectedSlideId] = useState('slide-1');
+  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>(() => loadDeck().slides.some((item) => Boolean(slideRichHtml(item))) ? 'preview' : 'edit');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [presenting, setPresenting] = useState(false);
   const [presentIndex, setPresentIndex] = useState(0);
   const [presentScale, setPresentScale] = useState(1);
@@ -541,7 +742,7 @@ function App() {
   const [bgmPlaying, setBgmPlaying] = useState(false);
   const [zoom, setZoom] = useState(72);
   const [agentPrompt, setAgentPrompt] = useState('');
-  const [agentAttachment, setAgentAttachment] = useState<AgentAttachment | null>(null);
+  const [agentAttachments, setAgentAttachments] = useState<AgentAttachment[]>([]);
   const [agentScope, setAgentScope] = useState<AgentScope>('deck');
   const [availableSkills, setAvailableSkills] = useState<AgentSkill[]>([]);
   const [templates, setTemplates] = useState<StyleTemplate[]>([]);
@@ -560,6 +761,8 @@ function App() {
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [versions, setVersions] = useState<DeckVersionInfo[]>([]);
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
+  const [watermarkMenuOpen, setWatermarkMenuOpen] = useState(false);
+  const watermarkInputRef = useRef<HTMLInputElement>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [regionRect, setRegionRect] = useState<RegionRect | null>(null);
   const [regionHint, setRegionHint] = useState<RegionHint | null>(null);
@@ -571,6 +774,11 @@ function App() {
   const agentStartedAtRef = useRef<number | null>(null);
   const agentTaskStartedAtRef = useRef<Record<string, number>>({});
   const stageRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const replaceImageTargetRef = useRef<string | null>(null);
+  const dragRef = useRef<{ id: string; startX: number; startY: number; frame: Frame } | null>(null);
+  const editDirtyRef = useRef(false);
+  const forcedPreviewRef = useRef(false);
   const agentAttachmentInputRef = useRef<HTMLInputElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const regionStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -604,11 +812,22 @@ function App() {
   }, [deck]);
 
   useEffect(() => {
-    // localStorage may be small when decks contain embedded images. Keep as many
-    // recent snapshots as fit; the server-backed project history remains canonical.
-    for (let count = Math.min(12, history.length); count >= 1; count -= 1) {
+    // 历史列表写入 localStorage 时剥离体积较大的 rich_html，避免超出 5MB 配额导致历史保存失败；
+    // 切换历史时会自动从后端 getDeck 拉取完整数据。
+    const compactHistory = history.slice(0, 12).map((entry) => ({
+      ...entry,
+      deck: {
+        ...entry.deck,
+        slides: entry.deck.slides.map((s) => {
+          if (!s.metadata?.rich_html) return s;
+          const { rich_html: _drop, ...restMeta } = s.metadata;
+          return { ...s, metadata: restMeta };
+        }),
+      },
+    }));
+    for (let count = compactHistory.length; count >= 1; count -= 1) {
       try {
-        window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, count)));
+        window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(compactHistory.slice(0, count)));
         return;
       } catch {
         // Retry with fewer snapshots instead of losing the complete history write.
@@ -665,12 +884,70 @@ function App() {
   const slide = useMemo(() => deck.slides.find((item) => item.id === selectedSlideId) ?? deck.slides[0], [deck.slides, selectedSlideId]);
   const presentationSlide = deck.slides[presentIndex] ?? deck.slides[0];
   const highFidelityMode = isHighFidelityDeck(deck);
+  const deckWatermark = useMemo(() => getDeckWatermark(deck), [deck]);
+  const currentRichHtml = slideRichHtml(slide);
+  const deckHasRichHtml = useMemo(() => deck.slides.some((item) => Boolean(slideRichHtml(item))), [deck.slides]);
+  // 高保真 Deck 由 PPTAgent 真实排版，元素与版面强绑定，强制只读以免手动微调破坏还原度。
+  const canEdit = !highFidelityMode;
+  const editing = canvasMode === 'edit' && canEdit;
+  const selectedElement = editing ? slide?.elements.find((item) => item.id === selectedElementId) ?? null : null;
+
+  useEffect(() => {
+    if (highFidelityMode) {
+      // 高保真 Deck 强制只读；切回普通 Deck 时自动恢复可编辑，但不覆盖用户手动选择的只读。
+      forcedPreviewRef.current = true;
+      setCanvasMode('preview');
+    } else if (forcedPreviewRef.current) {
+      forcedPreviewRef.current = false;
+      setCanvasMode(deckHasRichHtml ? 'preview' : 'edit');
+    }
+  }, [highFidelityMode, deckHasRichHtml]);
+
+  useEffect(() => {
+    setSelectedElementId(null);
+  }, [selectedSlideId]);
+
+  // 元素编辑后防抖同步到服务器；没有服务端 Deck 时只留在本地历史。
+  useEffect(() => {
+    if (!editDirtyRef.current) return;
+    const timer = window.setTimeout(() => {
+      editDirtyRef.current = false;
+      const serverDeckId = serverDeckIdRef.current;
+      if (!serverDeckId) {
+        setMessage('已保存到本地 · 连接后端后自动同步');
+        return;
+      }
+      void updateDeck(serverDeckId, { title: deck.title, ir: deck })
+        .then(() => setMessage('已自动保存到服务器'))
+        .catch(() => setMessage('已保存到本地 · 服务器暂不可用'));
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [deck]);
+
+  useEffect(() => {
+    function handleEditorKey(event: KeyboardEvent) {
+      if (presenting || !editing) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable || target.closest('button, a'))) return;
+      if (event.key === 'Escape') {
+        setSelectedElementId(null);
+        return;
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedElementId) {
+        event.preventDefault();
+        deleteElement(selectedElementId);
+      }
+    }
+    window.addEventListener('keydown', handleEditorKey);
+    return () => window.removeEventListener('keydown', handleEditorKey);
+  }, [presenting, editing, selectedElementId]);
   const selectedTemplateMeta = templates.find((item) => item.id === selectedTemplate) ?? null;
   // 文件没有获得服务端 attachment id 时，绝不能只把文件名发给 Agent：那会让用户以为图片已被理解，实际后端并没有图片字节。
-  const agentSubmitDisabled = (!agentPrompt.trim() && !agentAttachment)
+  const anyAttachmentUploading = agentAttachments.some((item) => item.uploading);
+  const agentSubmitDisabled = (!agentPrompt.trim() && agentAttachments.length === 0)
     || agentBusy
-    || Boolean(agentAttachment?.uploading)
-    || Boolean(agentAttachment && !agentAttachment.id);
+    || anyAttachmentUploading
+    || agentAttachments.some((item) => !item.uploading && !item.id);
 
   const mentionItems = useMemo<MentionItem[]>(() => {
     if (!mention) return [];
@@ -688,7 +965,7 @@ function App() {
   }, [mention, templates, availableSkills]);
 
   function appendTrace(entry: AgentTrace) {
-    setAgentTrace((items) => [...items, entry].slice(-12));
+    setAgentTrace((items) => [...items, entry].slice(-24));
   }
 
   function handleComposerChange(event: ChangeEvent<HTMLTextAreaElement>) {
@@ -749,8 +1026,8 @@ function App() {
   useEffect(() => {
     if (!presenting) return;
     function updateScale() {
-      // 铺满整个视口：按较大比例缩放，超出部分居中裁切。
-      const scale = Math.max(
+      // 完整适配视口：按较小比例等比缩放，确保 16:9 幻灯片内容不被裁切。
+      const scale = Math.min(
         window.innerWidth / PRESENT_BASE_WIDTH,
         window.innerHeight / PRESENT_BASE_HEIGHT,
       );
@@ -839,7 +1116,181 @@ function App() {
   }, [presenting, deck.slides.length]);
 
   function updateDeckTitle(title: string) {
+    markEdited();
     setDeck((current) => ({ ...current, title }));
+  }
+
+  function applyWatermark(next: WatermarkConfig | null) {
+    markEdited();
+    setDeck((current) => {
+      const meta = { ...(current.metadata ?? {}) };
+      if (next) meta.watermark = next;
+      else delete meta.watermark;
+      return { ...current, metadata: meta };
+    });
+    setMessage(next ? '已应用校徽/水印（预览、播放与导出 PPTX 同步生效）' : '已关闭水印');
+  }
+
+  function handleWatermarkFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !file.type.startsWith('image/')) return;
+    void readImageFile(file, 900).then((asset) => {
+      applyWatermark({
+        enabled: true,
+        src: asset.src,
+        position: deckWatermark?.position ?? 'top-right',
+        opacity: deckWatermark?.position === 'center' ? 0.14 : 0.88,
+        auto_invert: true,
+      });
+      setWatermarkMenuOpen(false);
+    }).catch((error) => setMessage(error instanceof Error ? error.message : '水印图片读取失败'));
+  }
+
+  function markEdited() {
+    editDirtyRef.current = true;
+  }
+
+  function stripRichHtml(item: SlideIR): SlideIR {
+    if (!item.metadata?.rich_html) return item;
+    const { rich_html: _drop, ...rest } = item.metadata;
+    return { ...item, metadata: rest };
+  }
+
+  function updateSlide(patch: Partial<SlideIR>) {
+    markEdited();
+    setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === slide.id ? stripRichHtml({ ...item, ...patch }) : item) }));
+  }
+
+  function updateElement(id: string, updater: (element: SlideElement) => SlideElement) {
+    markEdited();
+    setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === slide.id ? stripRichHtml({ ...item, elements: item.elements.map((element) => element.id === id ? updater(element) : element) }) : item) }));
+  }
+
+  function addText() {
+    if (!editing) return;
+    const element: TextElement = { type: 'text', id: `text-${Date.now()}`, frame: { x: 1.2, y: 3, w: 5.5, h: 0.7 }, text: '双击右侧输入框编辑这段文字', style: { font_size: 18, color: '#334155' }, z_index: 4 };
+    updateSlide({ elements: [...slide.elements, element] });
+    setSelectedElementId(element.id);
+    setInspectorOpen(true);
+  }
+
+  function addShape() {
+    if (!editing) return;
+    const element: ShapeElement = { type: 'shape', id: `shape-${Date.now()}`, shape: 'roundRect', frame: { x: 6.8, y: 3.2, w: 3.5, h: 1.6 }, fill: { color: '#EEF2FF' }, stroke: { color: '#C7D2FE', width: 1 }, z_index: 1 };
+    updateSlide({ elements: [...slide.elements, element] });
+    setSelectedElementId(element.id);
+    setInspectorOpen(true);
+  }
+
+  function deleteElement(id: string) {
+    if (!editing) return;
+    markEdited();
+    setDeck((current) => ({
+      ...current,
+      slides: current.slides.map((item) => item.id === slide.id ? stripRichHtml({ ...item, elements: item.elements.filter((element) => element.id !== id) }) : item),
+    }));
+    setSelectedElementId(null);
+    setMessage('已删除元素');
+  }
+
+  function chooseImage(targetId: string | null = null) {
+    if (!editing) return;
+    replaceImageTargetRef.current = targetId;
+    imageInputRef.current?.click();
+  }
+
+  function handleImageFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setMessage('请选择图片文件');
+      return;
+    }
+    const targetId = replaceImageTargetRef.current;
+    replaceImageTargetRef.current = null;
+    void readImageFile(file, 1600)
+      .then((asset) => {
+        if (targetId) {
+          updateElement(targetId, (element) => element.type === 'image' ? { ...element, src: asset.src } : element);
+          setMessage('图片已替换');
+          return;
+        }
+        // 按原图比例给一个居中的初始框，避免固定尺寸导致图片被压缩或留白。
+        const ratio = asset.width / Math.max(1, asset.height);
+        let width = 6;
+        let height = width / ratio;
+        if (height > 4) {
+          height = 4;
+          width = height * ratio;
+        }
+        const element: ImageElement = {
+          type: 'image',
+          id: `image-${Date.now()}`,
+          frame: { x: (slide.width - width) / 2, y: (slide.height - height) / 2, w: width, h: height },
+          src: asset.src,
+          fit: 'contain',
+          z_index: 3,
+        };
+        updateSlide({ elements: [...slide.elements, element] });
+        setSelectedElementId(element.id);
+        setInspectorOpen(true);
+        setMessage('图片已插入画布');
+      })
+      .catch((error) => setMessage(error instanceof Error ? error.message : '图片读取失败'));
+  }
+
+  function startDrag(event: PointerEvent<HTMLDivElement>, element: SlideElement) {
+    if (!editing) return;
+    event.stopPropagation();
+    setSelectedElementId(element.id);
+    setInspectorOpen(true);
+    dragRef.current = { id: element.id, startX: event.clientX, startY: event.clientY, frame: { ...element.frame } };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function moveDrag(event: PointerEvent<HTMLDivElement>) {
+    if (!editing || !dragRef.current || !stageRef.current) return;
+    const drag = dragRef.current;
+    const stageRect = stageRef.current.getBoundingClientRect();
+    const deltaX = ((event.clientX - drag.startX) / stageRect.width) * slide.width;
+    const deltaY = ((event.clientY - drag.startY) / stageRect.height) * slide.height;
+    updateElement(drag.id, (element) => ({ ...element, frame: { ...element.frame, x: clamp(drag.frame.x + deltaX, 0, slide.width - drag.frame.w), y: clamp(drag.frame.y + deltaY, 0, slide.height - drag.frame.h) } }));
+  }
+
+  function endDrag() {
+    dragRef.current = null;
+  }
+
+  function scaleSelected(factor: number) {
+    if (!editing || !selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
+    const nextW = clamp(selectedElement.frame.w * factor, 0.25, slide.width);
+    const nextH = clamp(selectedElement.frame.h * factor, 0.25, slide.height);
+    const nextX = clamp(selectedElement.frame.x - (nextW - selectedElement.frame.w) / 2, 0, slide.width - nextW);
+    const nextY = clamp(selectedElement.frame.y - (nextH - selectedElement.frame.h) / 2, 0, slide.height - nextH);
+    updateElement(selectedElement.id, (element) => ({ ...element, frame: { x: nextX, y: nextY, w: nextW, h: nextH } }));
+  }
+
+  function rotateSelected(degrees: number) {
+    if (!editing || !selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
+    updateElement(selectedElement.id, (element) => {
+      if (element.type === 'image' || element.type === 'shape') {
+        const current = element.rotation ?? 0;
+        return { ...element, rotation: (current + degrees + 360) % 360 };
+      }
+      return element;
+    });
+  }
+
+  function flipSelected(axis: 'x' | 'y') {
+    if (!editing || !selectedElement || (selectedElement.type !== 'image' && selectedElement.type !== 'shape')) return;
+    updateElement(selectedElement.id, (element) => {
+      if (element.type === 'image' || element.type === 'shape') {
+        return axis === 'x' ? { ...element, flipX: !element.flipX } : { ...element, flipY: !element.flipY };
+      }
+      return element;
+    });
   }
 
   function startPresentation() {
@@ -850,34 +1301,56 @@ function App() {
 
   async function handleAgentAttachmentChange(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
-    const file = input.files?.[0];
+    const files = Array.from(input.files ?? []);
     input.value = '';
-    if (!file) return;
-    const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name);
-    setAgentAttachment({ name: file.name, size: file.size, type: file.type, uploading: true });
-    setMessage(isImage ? `正在上传图片素材：${file.name}` : `正在上传并解析附件：${file.name}`);
-    try {
-      const uploaded = await uploadAttachment(file);
-      // 用户可能在上传过程中移除了附件；只有仍处于上传中的同一文件才落库。
-      setAgentAttachment((current) => current?.uploading && current.name === file.name
-        ? { id: uploaded.id, name: uploaded.name, size: uploaded.size, type: uploaded.content_type, uploading: false }
-        : current);
-      setMessage(isImage
-        ? `图片已上传：${uploaded.name}；提交需求后将由图片理解 Agent 判断用途`
-        : uploaded.preview ? `附件已解析：${uploaded.name}` : `附件已上传，但未提取到文本：${uploaded.name}`);
-    } catch (error) {
-      // 不保留“只有文件名”的伪附件；否则后端无法读取文件，却会让用户误以为图片已经交给了 Agent。
-      setAgentAttachment((current) => current?.uploading && current.name === file.name ? null : current);
-      setMessage(error instanceof Error
-        ? `附件上传失败，图片尚未发送给 Agent：${error.message}`
-        : '附件上传失败，图片尚未发送给 Agent；请恢复后端后重新上传');
+    if (files.length === 0) return;
+    const maxTotal = 10;
+    const remainingSlots = Math.max(0, maxTotal - agentAttachments.length);
+    const selectedFiles = files.slice(0, remainingSlots);
+    if (selectedFiles.length === 0) {
+      setMessage(`最多同时添加 ${maxTotal} 个附件`);
+      return;
     }
+
+    const pendingItems: AgentAttachment[] = selectedFiles.map((file, idx) => ({
+      localId: `${Date.now()}-${idx}-${file.name}`,
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      uploading: true,
+    }));
+    setAgentAttachments((current) => [...current, ...pendingItems]);
+    setMessage(selectedFiles.length > 1
+      ? `正在上传并解析 ${selectedFiles.length} 个附件…`
+      : `正在上传并解析附件：${selectedFiles[0].name}`);
+
+    await Promise.all(
+      selectedFiles.map(async (file, idx) => {
+        const localId = pendingItems[idx].localId;
+        const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name);
+        try {
+          const uploaded = await uploadAttachment(file);
+          setAgentAttachments((current) =>
+            current.map((item) => item.localId === localId
+              ? { localId, id: uploaded.id, name: uploaded.name, size: uploaded.size, type: uploaded.content_type, uploading: false }
+              : item),
+          );
+          setMessage(isImage
+            ? `图片已上传：${uploaded.name}；提交需求后将由图片理解 Agent 判断用途`
+            : uploaded.preview ? `附件已解析：${uploaded.name}` : `附件已上传，但未提取到文本：${uploaded.name}`);
+        } catch (error) {
+          setAgentAttachments((current) => current.filter((item) => item.localId !== localId));
+          setMessage(error instanceof Error
+            ? `附件「${file.name}」上传失败：${error.message}`
+            : `附件「${file.name}」上传失败；请恢复后端后重新上传`);
+        }
+      }),
+    );
   }
 
   const isImageAttachment = (item: AgentAttachment) => item.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(item.name);
 
-  async function importAttachmentToKnowledgeBase() {
-    const attachment = agentAttachment;
+  async function importAttachmentToKnowledgeBase(attachment: AgentAttachment) {
     if (!attachment?.id || isImageAttachment(attachment)) return;
     try {
       const doc = await importAttachmentToKnowledge(attachment.id);
@@ -972,7 +1445,7 @@ function App() {
     setAgentBusy(false);
     setPendingPlan(null);
     setAgentPrompt('');
-    setAgentAttachment(null);
+    setAgentAttachments([]);
     setAgentScope('deck');
     setSelectedTemplate(null);
     setMention(null);
@@ -1058,7 +1531,7 @@ function App() {
     setAgentScope('slide');
     setAgentBusy(false);
     setAgentPrompt('');
-    setAgentAttachment(null);
+    setAgentAttachments([]);
     setSelectedTemplate(null);
     setMention(null);
     setAgentMessages(entry.messages?.length ? entry.messages : [
@@ -1235,6 +1708,11 @@ function App() {
         tone: count > 0 ? 'success' : 'warning',
       });
     }
+    if (event.event_type === 'intent.resolved') {
+      const mode = String(event.payload.mode ?? 'chat');
+      if (mode !== 'chat') setPendingPlan(null);
+      appendTrace({ label: '意图识别', detail: mode === 'chat' ? '直接对话' : mode === 'plan' ? '整合会话记忆，生成方案' : '执行 PPT 修改' });
+    }
     if (event.event_type === 'plan.proposed') {
       const plan = event.payload.plan as AgentPlan | undefined;
       if (plan && Array.isArray(plan.slides) && plan.slides.length > 0) {
@@ -1264,6 +1742,19 @@ function App() {
         ?? updatedDeck.slides[0];
       onIrApplied();
       setDeck(updatedDeck);
+      if (updatedDeck.slides.some((item) => Boolean(slideRichHtml(item)))) {
+        setCanvasMode('preview');
+      }
+      // 立即把生成好的 Deck 写入历史列表，避免防抖前切换或刷新丢记录。
+      setHistory((items) => upsertHistory(items, {
+        id: historyEntryIdRef.current,
+        title: updatedDeck.title || '未命名演示文稿',
+        deck: updatedDeck,
+        savedAt: new Date().toISOString(),
+        serverDeckId: serverDeckIdRef.current ?? undefined,
+        serverProjectId: window.localStorage.getItem(SERVER_PROJECT_STORAGE_KEY) ?? undefined,
+        agentSessionId: agentSessionIdRef.current ?? undefined,
+      }));
       setWorkspaceMode('editor');
       if (nextSlide) {
         setSelectedSlideId(nextSlide.id);
@@ -1334,10 +1825,10 @@ function App() {
   async function submitAgent(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = agentPrompt.trim();
-    if ((!prompt && !agentAttachment) || agentBusy || agentAttachment?.uploading) return;
-    const attachment = agentAttachment;
+    if ((!prompt && agentAttachments.length === 0) || agentBusy || anyAttachmentUploading) return;
+    const attachments = agentAttachments;
     const wasCreating = workspaceMode === 'start';
-    const requestText = prompt || '请根据这个附件生成一份演示文稿';
+    const requestText = prompt || '请根据这些附件资料生成一份演示文稿';
     const targetSlideId = !wasCreating && agentScope === 'slide' ? slide.id : null;
     const selectedSkillNames = selectedSkillName === 'auto' ? [] : [selectedSkillName];
     const scopeLabel = wasCreating ? '' : targetSlideId ? '（仅当前页）' : '（整份）';
@@ -1345,7 +1836,8 @@ function App() {
     const requestForAgent = !wasCreating && !targetSlideId
       ? `${requestText}\n编辑范围：整份演示文稿。`
       : requestText;
-    const userMessage = `${requestText}${scopeLabel}${selectedTemplateMeta ? `\n🎨 模板：${selectedTemplateMeta.name}` : ''}${selectedSkillNames.length ? `\n◇ 技能：${selectedSkillNames.join('、')}` : ''}${attachment ? `\n📎 ${attachment.name}` : ''}`;
+    const attachmentNamesLine = attachments.length ? `\n📎 ${attachments.map((item) => item.name).join('、')}` : '';
+    const userMessage = `${requestText}${scopeLabel}${selectedTemplateMeta ? `\n🎨 模板：${selectedTemplateMeta.name}` : ''}${selectedSkillNames.length ? `\n◇ 技能：${selectedSkillNames.join('、')}` : ''}${attachmentNamesLine}`;
     const runId = agentRunRef.current + 1;
     let appliedIr = false;
     let serverRunStarted = false;
@@ -1356,27 +1848,21 @@ function App() {
     setAgentActivity('正在建立实时连接');
     setAgentTrace([]);
     agentTaskStartedAtRef.current = {};
-    setPendingPlan(null);
     setMention(null);
     setStreamingReply(null);
-    if (wasCreating) {
-      // 首次对话立即进入画布：先展示空白画布，方案生成后再在右侧确认。
-      setWorkspaceMode('editor');
-      setSelectedSlideId(deck.slides[0]?.id ?? 'slide-1');
-    }
     setAgentBusy(true);
-    const attachmentIsImage = Boolean(attachment && (attachment.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(attachment.name)));
+    const attachmentIsImage = attachments.some((item) => isImageAttachment(item));
     setAgentMessages((messages) => [...messages, { role: 'user', text: userMessage }]);
     appendTrace({
-      label: attachment ? (attachmentIsImage ? '图片素材' : '附件') : '需求理解',
-      detail: attachment
-        ? `已接收「${attachment.name}」，正在${attachmentIsImage ? '理解图片用途' : '读取内容'}`
-        : `正在判断这是${wasCreating ? '创作方案' : '对话还是 PPT 修改'}请求`,
+      label: attachments.length ? (attachmentIsImage ? '图片素材' : '参考附件') : '需求理解',
+      detail: attachments.length
+        ? `已接收 ${attachments.length} 个附件（${attachments.map((item) => item.name).join('、')}），正在读取并分析`
+        : '正在识别对话、方案生成或 PPT 修改意图',
     });
     setAgentPrompt('');
-    setAgentAttachment(null);
+    setAgentAttachments([]);
     setRegionHint(null);
-    setMessage(wasCreating ? 'Agent 正在整理方案…' : 'Agent 正在生成画布内容…');
+    setMessage('Agent 正在理解你的消息…');
 
     try {
       const { projectId: serverProjectId, deckId: serverDeckId } = await ensureServerDeck();
@@ -1390,7 +1876,7 @@ function App() {
       const run = await sendAgentMessage(
         sessionId,
         requestForAgent,
-        attachment ? [{ id: attachment.id, name: attachment.name, size: attachment.size, content_type: attachment.type || 'application/octet-stream' }] : [],
+        attachments.map((item) => ({ id: item.id, name: item.name, size: item.size, content_type: item.type || 'application/octet-stream' })),
         targetSlideId,
         selectedSkillNames,
         selectedTemplate,
@@ -1434,7 +1920,7 @@ function App() {
       setPendingPlan(null);
       const fallbackSlideId = targetSlideId ?? slide.id;
       const elements = makeLocalAgentElements(requestText);
-      setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === fallbackSlideId ? { ...item, elements, notes: `Generated locally from: ${requestText}${attachment ? `\nAttachment: ${attachment.name}` : ''}` } : item) }));
+      setDeck((current) => ({ ...current, slides: current.slides.map((item) => item.id === fallbackSlideId ? { ...item, elements, notes: `Generated locally from: ${requestText}${attachments.length ? `\nAttachment: ${attachments.map((a) => a.name).join(', ')}` : ''}` } : item) }));
       setWorkspaceMode('editor');
       setSelectedSlideId(fallbackSlideId);
       setJob({ id: `local-${Date.now()}`, deck_id: deck.deck_id, status: 'completed', current_step: 'local_render' });
@@ -1485,7 +1971,7 @@ function App() {
           <div className="breadcrumbs"><span>{resourceSection ? 'Agent 资源中心' : '画布工作台'}</span>{resourceSection ? <><b>/</b><strong>{resourceSection === 'templates' ? '模板库' : resourceSection === 'inspiration' ? '参考资料' : resourceSection === 'brand' ? '品牌规范' : '技能插件'}</strong></> : workspaceMode === 'editor' && <><b>/</b><input value={deck.title} onChange={(event) => updateDeckTitle(event.target.value)} aria-label="Deck title" /></>}</div>
           {resourceSection ? <div className="top-actions"><button className="ghost-button" onClick={() => setResourceSection(null)}>返回画布</button></div> : workspaceMode === 'start' ? <div className="top-actions"><span className="local-mode">AI 创作模式</span></div> : <div className="top-actions"><span className={`status-dot ${job?.status === 'completed' ? 'success' : ''}`} /><span className="save-state">{message}</span><span className="local-mode">{highFidelityMode ? 'PPTAgent 高保真' : serverDeckIdRef.current ? '已连接 Agent' : '本地模式'}</span><button className="ghost-button" onClick={openVersions}>版本</button><button className="primary-button" onClick={exportPptx} disabled={generating}>{generating ? '处理中…' : highFidelityMode ? '下载高保真 PPTX' : '导出 PPTX'}</button></div>}
         </header>
-        <input ref={agentAttachmentInputRef} className="hidden-input" type="file" accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.json,.png,.jpg,.jpeg,.webp" onChange={handleAgentAttachmentChange} />
+        <input ref={agentAttachmentInputRef} className="hidden-input" type="file" multiple accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.json,.png,.jpg,.jpeg,.webp" onChange={handleAgentAttachmentChange} />
 
         {resourceSection ? <ResourceHub section={resourceSection} onSelectTemplate={(templateId) => { setSelectedTemplate(templateId); setResourceSection(null); }} /> : workspaceMode === 'start' ? (
           <section className="creation-screen">
@@ -1497,17 +1983,46 @@ function App() {
             </div>
             <form className="creation-composer" onSubmit={submitAgent}>
               <div className="composer-options"><SkillPicker skills={availableSkills} value={selectedSkillName} onChange={setSelectedSkillName} disabled={agentBusy} autoLabel="自动选择" /></div>
-              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small>{!agentAttachment.uploading && !isImageAttachment(agentAttachment) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase()} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}<button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
+              {agentAttachments.length > 0 && (
+                <div className="attachment-chip-list">
+                  {agentAttachments.map((item) => (
+                    <div key={item.localId} className="attachment-chip">
+                      <span>📎</span>
+                      <span className="attachment-name">{item.name}</span>
+                      <small>{item.uploading ? '上传中…' : formatFileSize(item.size)}</small>
+                      {!item.uploading && !isImageAttachment(item) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase(item)} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}
+                      <button type="button" onClick={() => setAgentAttachments((current) => current.filter((x) => x.localId !== item.localId))} aria-label={`移除附件 ${item.name}`}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {selectedTemplateMeta && <div className="attachment-chip template-chip"><span>🎨</span><span className="attachment-name">{selectedTemplateMeta.name}</span><small>本次生成锁定该风格</small><button type="button" onClick={() => setSelectedTemplate(null)} aria-label="移除模板">×</button></div>}
               <div className="composer-textarea">
-                <textarea ref={composerTextareaRef} value={agentPrompt} onChange={handleComposerChange} onKeyDown={handleAgentComposerKeyDown} onBlur={() => setMention(null)} placeholder="输入你想创作的内容，@ 可引用模板或技能，例如：为 AI 产品做一份 5 页发布会 PPT…" rows={5} aria-label="开始创作" />
+                <textarea ref={composerTextareaRef} value={agentPrompt} onChange={handleComposerChange} onKeyDown={handleAgentComposerKeyDown} onBlur={() => setMention(null)} placeholder="输入你想创作的内容，@ 可引用模板或技能，支持一次上传多个文档/图片…" rows={5} aria-label="开始创作" />
                 {mention && <MentionMenu items={mentionItems} activeIndex={mention.index} onPick={applyMention} />}
               </div>
-              <div className="creation-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? 'Agent 正在整理方案…' : agentAttachment?.uploading ? '正在上传并解析附件…' : 'Enter 发送 · Shift+Enter 换行 · @ 引用'}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '生成方案'} <span>↗</span></button></div>
+              <div className="creation-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件{agentAttachments.length > 0 ? ` (${agentAttachments.length})` : ''}</button><span>{agentBusy ? agentActivity : anyAttachmentUploading ? '正在上传并解析附件…' : '支持多文件上传 · Enter 发送 · @ 引用'}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '生成方案'} <span>↗</span></button></div>
             </form>
+            <AgentThinkingCard busy={agentBusy} connection={agentConnection} activity={agentActivity} elapsedMs={agentElapsedMs} trace={agentTrace} variant="creation" />
+            {(streamingReply !== null || agentMessages.some((m) => m.role === 'user')) && !pendingPlan && (
+              <div className="creation-chat-log" aria-live="polite">
+                {agentMessages.slice(-4).map((msg, idx) => (
+                  <div key={`start-msg-${idx}`} className={`agent-message ${msg.role}`}>
+                    <span className="agent-avatar">{msg.role === 'agent' ? '✦' : '你'}</span>
+                    <p style={{ maxWidth: '100%', whiteSpace: 'pre-wrap' }}>{msg.text}</p>
+                  </div>
+                ))}
+                {streamingReply !== null && (
+                  <div className="agent-message agent streaming">
+                    <span className="agent-avatar">✦</span>
+                    <p style={{ maxWidth: '100%', whiteSpace: 'pre-wrap' }}>{streamingReply}<span className="stream-caret" /></p>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="creation-suggestions"><span>试试：</span><button type="button" onClick={() => setAgentPrompt('为 AI 产品做一份 5 页发布会 PPT')}>产品发布会</button><button type="button" onClick={() => setAgentPrompt('制作一份简洁的季度业务复盘 PPT')}>季度复盘</button><button type="button" onClick={() => setAgentPrompt('做一份面向投资人的创业项目介绍 PPT')}>项目介绍</button></div>
+            <p className="fidelity-tip">高保真排版（PPTAgent）视觉质量更高，但生成后不可逐元素编辑；需要手动微调时请使用可编辑模式。</p>
             {pendingPlan && <AgentPlanCard plan={pendingPlan.plan} status={pendingPlan.status} busy={agentBusy} onConfirm={confirmAgentPlan} />}
-            {agentBusy && <div className="creation-progress"><span className="progress-dot" />{pendingPlan ? '正在按方案生成 PPT，完成后会自动打开画布…' : '正在整理内容方案，确认后才会生成 PPT…'}</div>}
           </section>
         ) : (
         <div className="editor-layout">
@@ -1533,7 +2048,9 @@ function App() {
                 >
                   <div className="slide-number">{String(index + 1).padStart(2, '0')}</div>
                   <div className="thumbnail" style={backgroundStyle(item.background)}>
-                    {item.elements.map((element) => <div key={element.id} className={`thumb-element ${element.type}`} style={elementStyle(element, item)} />)}
+                    {slideRichHtml(item)
+                      ? <RichSlideFrame html={slideRichHtml(item)!} />
+                      : item.elements.map((element) => <div key={element.id} className={`thumb-element ${element.type}`} style={elementStyle(element, item)} />)}
                   </div>
                   <span className="slide-name">{index === 0 ? '封面' : `页面 ${index + 1}`}</span>
                 </div>
@@ -1542,30 +2059,95 @@ function App() {
           </section>
 
           <section className="canvas-panel">
-            <div className="canvas-toolbar"><div className="toolbar-group"><span className="canvas-mode-label">预览模式</span><button className={`tool-button ${selectMode ? 'active' : ''}`} onClick={() => { setSelectMode((value) => !value); setRegionRect(null); }} title="框选一块区域，让 AI 只修改这块内容">⬚ 圈选</button></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
+            <div className="canvas-toolbar"><div className="toolbar-group"><span className={`canvas-mode-label ${editing ? 'is-edit' : ''} ${highFidelityMode ? 'is-locked' : ''}`}>{highFidelityMode ? '高保真 · 只读' : editing ? '元素编辑' : currentRichHtml ? '高颜值预览' : '预览'}</span><div className="canvas-mode-switch" role="group" aria-label="画布编辑模式"><button type="button" className={!editing ? 'active' : ''} onClick={() => { setCanvasMode('preview'); setSelectedElementId(null); }} title="Gamma 风格高颜值预览视图">{deckHasRichHtml ? '高颜值预览' : '不可编辑'}</button><button type="button" className={editing ? 'active' : ''} disabled={highFidelityMode} onClick={() => { setCanvasMode('edit'); setSelectMode(false); setRegionRect(null); }} title={highFidelityMode ? '高保真 Deck 由 PPTAgent 渲染，为保证版式还原不可逐元素编辑' : '切换到元素编辑模式，可拖动位置、修改文字与样式'}>元素编辑</button></div><button className={`tool-button ${selectMode ? 'active' : ''}`} onClick={() => { setSelectMode((value) => !value); setRegionRect(null); setSelectedElementId(null); }} title="框选一块区域，让 AI 只修改这块内容">⬚ 圈选</button><div className="watermark-menu"><input ref={watermarkInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleWatermarkFileChange} /><button type="button" className={`tool-button ${deckWatermark ? 'active' : ''}`} onClick={() => setWatermarkMenuOpen((v) => !v)} title="为整份 PPT 添加校徽或 Logo 水印">🏷 校徽/水印</button>{watermarkMenuOpen && <><div className="picker-backdrop" onClick={() => setWatermarkMenuOpen(false)} /><div className="watermark-pop"><div className="watermark-pop-title">整份 PPT 校徽 / 水印</div><div className="watermark-pos-grid"><button type="button" className={deckWatermark?.position === 'top-right' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'top-right', opacity: 0.9, auto_invert: true })}>右上角校徽</button><button type="button" className={deckWatermark?.position === 'bottom-left' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'bottom-left', opacity: 0.8, auto_invert: true })}>左下角页脚</button><button type="button" className={deckWatermark?.position === 'center' ? 'active' : ''} onClick={() => applyWatermark({ enabled: true, src: deckWatermark?.src ?? DEFAULT_SCHOOL_LOGO_URL, position: 'center', opacity: 0.14, auto_invert: true })}>居中淡水印</button><button type="button" className={!deckWatermark ? 'active' : ''} onClick={() => { applyWatermark(null); setWatermarkMenuOpen(false); }}>关闭水印</button></div><div className="watermark-actions"><button type="button" className="primary" onClick={() => { applyWatermark({ enabled: true, src: DEFAULT_SCHOOL_LOGO_URL, position: deckWatermark?.position ?? 'top-right', opacity: deckWatermark?.position === 'center' ? 0.14 : 0.9, auto_invert: true }); setWatermarkMenuOpen(false); }}>广州应科校徽</button><button type="button" onClick={() => watermarkInputRef.current?.click()}>上传图片</button></div></div></>}</div></div><div className="zoom-control"><button className="zoom-button" onClick={() => setZoom((value) => clamp(value - 10, 40, 160))} disabled={zoom <= 40} aria-label="缩小画布" title="缩小画布">−</button><button className="zoom-value" onClick={() => setZoom(72)} title="重置为 72%">{zoom}%</button><button className="zoom-button" onClick={() => setZoom((value) => clamp(value + 10, 40, 160))} disabled={zoom >= 160} aria-label="放大画布" title="放大画布">＋</button></div></div>
             <div className="canvas-area">
-              <div className="canvas-stage-wrap" style={{ transform: `scale(${zoom / 100})` }}><div className={`canvas-stage ${selectMode ? 'is-selecting' : ''}`} ref={stageRef} style={backgroundStyle(slide.background)} onPointerDown={selectMode ? startRegionSelect : undefined} onPointerMove={selectMode ? moveRegionSelect : undefined} onPointerUp={selectMode ? endRegionSelect : undefined}>
-                {slide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, slide))}
+              <div className="canvas-stage-wrap" style={{ transform: `scale(${zoom / 100})` }}><div className={`canvas-stage ${selectMode ? 'is-selecting' : ''} ${editing && !selectMode ? 'is-editing' : ''}`} ref={stageRef} style={backgroundStyle(slide.background)} onPointerDown={selectMode ? startRegionSelect : editing ? () => setSelectedElementId(null) : undefined} onPointerMove={selectMode ? moveRegionSelect : editing ? moveDrag : undefined} onPointerUp={selectMode ? endRegionSelect : endDrag} onPointerLeave={endDrag}>
+                {!editing && currentRichHtml
+                  ? <RichSlideFrame html={currentRichHtml} />
+                  : slide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element) => renderElement(element, slide, { selected: !selectMode && element.id === selectedElementId, interactive: editing && !selectMode, onPointerDown: startDrag }))}
+                <WatermarkOverlay watermark={deckWatermark} bgColor={slide.background.color} />
                 {regionRect && <div className="region-rect" style={{ left: `${regionRect.x * 100}%`, top: `${regionRect.y * 100}%`, width: `${regionRect.w * 100}%`, height: `${regionRect.h * 100}%` }} />}
               </div><div className="canvas-meta"><span>16:9 · {slide.width.toFixed(3)} × {slide.height.toFixed(1)} in</span><span>页面 {deck.slides.findIndex((item) => item.id === slide.id) + 1} / {deck.slides.length}</span></div></div>
             </div>
-            <div className="canvas-hint">{selectMode ? <><span>在画布上拖拽框选要修改的区域</span><span>·</span><span>完成后到右侧输入修改要求</span></> : <><span>预览模式</span><span>·</span><span>修改请使用右侧 AI 助手</span><span>·</span><span>导出可下载 PPTX</span></>}</div>
+            <div className="canvas-hint">{selectMode ? <><span>在画布上拖拽框选要修改的区域</span><span>·</span><span>完成后到右侧输入修改要求</span></> : highFidelityMode ? <><span className="hint-badge">高保真</span><span>PPTAgent 真实排版，视觉质量更高</span><span>·</span><span>为保证版式还原，此 Deck 不可逐元素编辑</span><span>·</span><span>修改请使用右侧 AI 助手</span></> : editing ? <><span className="hint-badge is-edit">可编辑</span><span>点击元素拖动位置</span><span>·</span><span>在右侧「元素编辑」修改文字与样式</span><span>·</span><span>Delete 删除</span></> : <><span>预览模式</span><span>·</span><span>切换到「可编辑」可直接调整元素</span><span>·</span><span>高保真版本质量更高，但生成后不可编辑</span></>}</div>
           </section>
 
           <aside className="right-dock">
+            {editing && (
+              <section className={`element-inspector ${inspectorOpen ? '' : 'is-collapsed'}`}>
+                <input ref={imageInputRef} className="hidden-input" type="file" accept="image/*" onChange={handleImageFileChange} />
+                <div className="inspector-head">
+                  <div><span className="eyebrow">ELEMENT</span><strong>元素编辑</strong></div>
+                  <button type="button" className="inspector-toggle" onClick={() => setInspectorOpen((value) => !value)} aria-expanded={inspectorOpen}>{inspectorOpen ? '收起' : '展开'}</button>
+                </div>
+                {inspectorOpen && (
+                  <div className="inspector-body">
+                    <div className="insert-actions">
+                      <button type="button" onClick={addText}>T 文本</button>
+                      <button type="button" onClick={addShape}>◇ 形状</button>
+                      <button type="button" onClick={() => chooseImage()}>▧ 图片</button>
+                    </div>
+                    {!selectedElement ? (
+                      <p className="inspector-empty">点击画布中的文本、形状或图片进行编辑；选中后按 Delete 可删除。</p>
+                    ) : (
+                      <div className="inspector-content">
+                        {selectedElement.type === 'text' && (
+                          <div className="inspector-section">
+                            <div className="section-title">文本</div>
+                            <label className="field"><span>内容</span><textarea value={selectedElement.text} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, text: event.target.value } : item)} /></label>
+                            <div className="field-grid">
+                              <NumberField label="字号" value={selectedElement.style?.font_size ?? 24} onChange={(value) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, font_size: value } } : item)} />
+                              <label className="field compact-field"><span>颜色</span><input type="color" value={selectedElement.style?.color ?? '#111827'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, color: event.target.value } } : item)} /></label>
+                            </div>
+                            <div className="segmented">
+                              <button type="button" className={selectedElement.style?.bold ? 'active' : ''} onClick={() => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, bold: !item.style?.bold } } : item)}>粗体</button>
+                              <button type="button" className={selectedElement.style?.italic ? 'active' : ''} onClick={() => updateElement(selectedElement.id, (item) => item.type === 'text' ? { ...item, style: { ...item.style, italic: !item.style?.italic } } : item)}>斜体</button>
+                            </div>
+                          </div>
+                        )}
+                        {selectedElement.type === 'shape' && (
+                          <div className="inspector-section">
+                            <div className="section-title">形状</div>
+                            <label className="field"><span>类型</span><select value={selectedElement.shape ?? 'rect'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, shape: event.target.value as ShapeElement['shape'] } : item)}><option value="rect">矩形</option><option value="roundRect">圆角矩形</option><option value="ellipse">椭圆</option><option value="line">线条</option></select></label>
+                            <div className="field-grid">
+                              <label className="field compact-field"><span>填充</span><input type="color" value={selectedElement.fill?.color ?? '#E2E8F0'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, fill: { ...item.fill, color: event.target.value } } : item)} /></label>
+                              <label className="field compact-field"><span>描边</span><input type="color" value={selectedElement.stroke?.color ?? '#94A3B8'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'shape' ? { ...item, stroke: { ...item.stroke, color: event.target.value } } : item)} /></label>
+                            </div>
+                          </div>
+                        )}
+                        {selectedElement.type === 'image' && (
+                          <div className="inspector-section">
+                            <div className="section-title">图片</div>
+                            <button type="button" className="outline-button" onClick={() => chooseImage(selectedElement.id)}>替换图片</button>
+                            <label className="field"><span>适应方式</span><select value={selectedElement.fit ?? 'contain'} onChange={(event) => updateElement(selectedElement.id, (item) => item.type === 'image' ? { ...item, fit: event.target.value as ImageElement['fit'] } : item)}><option value="contain">完整显示</option><option value="cover">铺满裁切</option><option value="stretch">拉伸填充</option></select></label>
+                          </div>
+                        )}
+                        {(selectedElement.type === 'image' || selectedElement.type === 'shape') && (
+                          <div className="inspector-section">
+                            <div className="section-title">变换</div>
+                            <div className="transform-actions">
+                              <button type="button" onClick={() => scaleSelected(0.9)}>缩小</button>
+                              <button type="button" onClick={() => scaleSelected(1.1)}>放大</button>
+                              <button type="button" onClick={() => rotateSelected(-15)}>↶ 左转 15°</button>
+                              <button type="button" onClick={() => rotateSelected(15)}>↷ 右转 15°</button>
+                              <button type="button" className={selectedElement.flipX ? 'active' : ''} onClick={() => flipSelected('x')}>水平翻转</button>
+                              <button type="button" className={selectedElement.flipY ? 'active' : ''} onClick={() => flipSelected('y')}>垂直翻转</button>
+                            </div>
+                            <div className="transform-angle">当前角度：{selectedElement.rotation ?? 0}°</div>
+                          </div>
+                        )}
+                        <div className="inspector-section">
+                          <button type="button" className="danger-button" onClick={() => deleteElement(selectedElement.id)}>删除元素</button>
+                          <p className="muted-copy">也可以按 Delete 或 Backspace 删除。</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
             <section className="agent-panel">
-            {(agentBusy || agentTrace.length > 0) && <details className="agent-run-status" open={agentBusy} aria-live="polite">
-              <summary>
-                <span className={`agent-connection ${agentConnection}`} />
-                <span>{agentBusy ? agentActivity : '本次处理完成'}</span>
-                <b>{agentBusy ? '用时' : '共用时'} {elapsedLabel(agentElapsedMs)}</b>
-              </summary>
-              <div className="agent-trace-list">
-                {agentTrace.map((entry, index) => <div className={`agent-trace-item ${entry.tone ?? ''}`} key={`${entry.label}-${entry.detail}-${index}`}>
-                  <strong>{entry.label}</strong><span>{entry.detail}</span>{entry.elapsedMs !== undefined && <small>{elapsedLabel(entry.elapsedMs)}</small>}
-                </div>)}
-              </div>
-            </details>}
+            <AgentThinkingCard busy={agentBusy} connection={agentConnection} activity={agentActivity} elapsedMs={agentElapsedMs} trace={agentTrace} variant="panel" />
             <div className="agent-messages" aria-live="polite">
               {agentMessages.map((message, index) => <div key={`${message.role}-${index}`} className={`agent-message ${message.role}`}><span className="agent-avatar">{message.role === 'agent' ? '✦' : '你'}</span><p>{message.text}</p></div>)}
               {streamingReply !== null && <div className="agent-message agent streaming"><span className="agent-avatar">✦</span><p>{streamingReply}<span className="stream-caret" /></p></div>}
@@ -1576,14 +2158,26 @@ function App() {
                   <button type="button" className={agentScope === 'slide' ? 'active' : ''} onClick={() => setAgentScope('slide')} disabled={agentBusy}>仅当前页</button>
                   <button type="button" className={agentScope === 'deck' ? 'active' : ''} onClick={() => setAgentScope('deck')} disabled={agentBusy}>整份</button>
                 </div><SkillPicker skills={availableSkills} value={selectedSkillName} onChange={setSelectedSkillName} disabled={agentBusy} autoLabel="自动技能" /></div>
-              {agentAttachment && <div className="attachment-chip"><span>📎</span><span className="attachment-name">{agentAttachment.name}</span><small>{agentAttachment.uploading ? '上传中…' : formatFileSize(agentAttachment.size)}</small>{!agentAttachment.uploading && !isImageAttachment(agentAttachment) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase()} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}<button type="button" onClick={() => setAgentAttachment(null)} aria-label="移除附件">×</button></div>}
+              {agentAttachments.length > 0 && (
+                <div className="attachment-chip-list">
+                  {agentAttachments.map((item) => (
+                    <div key={item.localId} className="attachment-chip">
+                      <span>📎</span>
+                      <span className="attachment-name">{item.name}</span>
+                      <small>{item.uploading ? '上传中…' : formatFileSize(item.size)}</small>
+                      {!item.uploading && !isImageAttachment(item) && <button type="button" onClick={() => void importAttachmentToKnowledgeBase(item)} title="把这份附件存入参考资料，之后创作会自动检索引用">＋ 资料</button>}
+                      <button type="button" onClick={() => setAgentAttachments((current) => current.filter((x) => x.localId !== item.localId))} aria-label={`移除附件 ${item.name}`}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {regionHint && <div className="attachment-chip region-chip"><span>⬚</span><span className="attachment-name">已圈选页面区域</span><small>{Math.round((regionHint.w / slide.width) * 100)}% 宽 × {Math.round((regionHint.h / slide.height) * 100)}% 高</small><button type="button" onClick={() => setRegionHint(null)} aria-label="清除圈选">×</button></div>}
               {selectedTemplateMeta && <div className="attachment-chip template-chip"><span>🎨</span><span className="attachment-name">{selectedTemplateMeta.name}</span><small>本次生成锁定该风格</small><button type="button" onClick={() => setSelectedTemplate(null)} aria-label="移除模板">×</button></div>}
               <div className="composer-textarea">
                 <textarea ref={composerTextareaRef} value={agentPrompt} onChange={handleComposerChange} onKeyDown={handleAgentComposerKeyDown} onBlur={() => setMention(null)} placeholder="可以讨论方案、询问建议，或直接描述要修改的内容；@ 可引用模板或技能…" rows={4} aria-label="AI 指令" />
                 {mention && <MentionMenu items={mentionItems} activeIndex={mention.index} onPick={applyMention} />}
               </div>
-              <div className="agent-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件</button><span>{agentBusy ? '正在处理…' : agentAttachment?.uploading ? '正在上传附件…' : `${agentScope === 'slide' ? '当前页范围' : '整份范围'} · Enter 发送`}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '发送'} <span>↗</span></button></div>
+              <div className="agent-composer-footer"><div className="composer-tools"><button type="button" className="attachment-button" onClick={() => agentAttachmentInputRef.current?.click()}>📎 上传附件{agentAttachments.length > 0 ? ` (${agentAttachments.length})` : ''}</button><span>{agentBusy ? agentActivity : anyAttachmentUploading ? '正在上传附件…' : `${agentScope === 'slide' ? '当前页范围' : '整份范围'} · Enter 发送`}</span></div><button type="submit" disabled={agentSubmitDisabled}>{agentBusy ? '处理中…' : '发送'} <span>↗</span></button></div>
             </form>
             <div className="agent-suggestions"><span>试试：</span><button type="button" onClick={() => setAgentPrompt('把当前页面标题改得更有冲击力')}>优化标题</button><button type="button" onClick={() => setAgentPrompt('为这一页补充一个三点要点区块')}>补充内容</button></div>
             </section>
@@ -1625,7 +2219,10 @@ function App() {
           >
             <div className="presentation-frame" style={{ transform: `scale(${presentScale})` }}>
               <div key={presentIndex} className="slide-enter presentation-stage" style={backgroundStyle(presentationSlide.background)}>
-                {presentationSlide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element, index) => renderElement(element, presentationSlide, 120 + index * 90))}
+                {slideRichHtml(presentationSlide)
+                  ? <RichSlideFrame html={slideRichHtml(presentationSlide)!} />
+                  : presentationSlide.elements.slice().sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0)).map((element, index) => renderElement(element, presentationSlide, { entranceDelay: 120 + index * 90 }))}
+                <WatermarkOverlay watermark={deckWatermark} bgColor={presentationSlide.background.color} />
               </div>
             </div>
           </div>

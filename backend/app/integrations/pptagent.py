@@ -78,7 +78,7 @@ class PptAgentClient:
     def health(self) -> dict[str, Any]:
         try:
             with httpx.Client(
-                timeout=min(5.0, self.settings.pptagent_timeout_seconds),
+                timeout=min(1.5, self.settings.pptagent_timeout_seconds),
                 transport=self.transport,
                 # PPTAgent is a loopback/private service. Inheriting desktop
                 # HTTP(S)_PROXY settings can route 127.0.0.1 through a VPN or

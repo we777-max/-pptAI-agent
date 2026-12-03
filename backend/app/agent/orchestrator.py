@@ -243,7 +243,7 @@ class MultiAgentOrchestrator:
                 f"[知识库:{item['title']}#{item['metadata'].get('chunk_index', 0)}] {item['content']}"
                 for item in knowledge
             ),
-            memory_context=tuple(
+            memory_context=request.memory_context + tuple(
                 f"[记忆:{item['title']}] {item['content']}" for item in memories
             ),
             brand_context=tuple(
@@ -302,6 +302,7 @@ class MultiAgentOrchestrator:
                 for item in image_attachments
             ),
             target_slide_id=self.request.target_slide_id,
+            style_template=style_template,
             retrieved_knowledge=tuple(knowledge),
             retrieved_memories=tuple(memories),
             brand_assets=tuple(brand_assets),
@@ -311,6 +312,7 @@ class MultiAgentOrchestrator:
             emit=self.emit,
             is_cancelled=self._is_cancelled,
         )
+        self.context.artifacts["resolved_mode"] = run.mode
         self.context.artifacts["selected_skills"] = list(selected_skill_names)
         self.tools = ToolExecutor(self.registry, self.context)
         self.workflow = WorkflowRuntime(
@@ -641,13 +643,11 @@ class MultiAgentOrchestrator:
             )
             return sources
 
-        strict_creative = "ppt-master" in self.request.skill_names
+        strict_creative = self.settings.pptagent_mode == "required"
         self.emit(
             "creative.mode_selected",
             {
-                "mode": "ppt-master-required"
-                if strict_creative
-                else self.settings.pptagent_mode,
+                "mode": self.settings.pptagent_mode,
                 "skills": list(self.request.skill_names),
             },
         )

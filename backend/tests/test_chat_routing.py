@@ -1,6 +1,42 @@
 from __future__ import annotations
 
+import pytest
+
+from app.agent.intent import fast_intent, resolve_intent
 from app.agent.service import is_chat_request
+
+
+@pytest.mark.parametrize('text', [
+    '你好', '这个背景怎么样？', '你有什么修改建议', '字体怎么改',
+    '先不要生成PPT，聊聊思路', '我来自一家教育公司', '你能制作PPT吗',
+])
+def test_discussion_does_not_mutate_blank_deck(text):
+    assert resolve_intent(text, (), blank=True, provider=object()) == 'chat'
+
+
+def test_explicit_plan_and_contextual_handoff():
+    assert fast_intent('把刚才聊的整理成PPT方案', blank=False) == 'plan'
+    class Router:
+        def classify_intent(self, text, history, *, blank):
+            assert '用户：受众是投资人' in history
+            return 'apply'
+    assert resolve_intent('按刚才的来', ('用户：受众是投资人',), blank=True, provider=Router()) == 'plan'
+
+
+def test_unavailable_or_invalid_router_defaults_to_chat():
+    class Router:
+        def classify_intent(self, *args, **kwargs):
+            raise RuntimeError('unavailable')
+    assert resolve_intent('开始吧', (), blank=False, provider=Router()) == 'chat'
+    assert resolve_intent('我正在研究PPT', (), blank=True, provider=Router()) == 'chat'
+
+
+def test_supervisor_respects_resolved_plan_on_existing_deck():
+    from app.agent.tools import ToolContext, ToolExecutor, build_tool_registry
+    context = ToolContext(run_id='r', request='给我蓝色风格方案', deck_summary='已有演示')
+    context.artifacts['resolved_mode'] = 'plan'
+    output = ToolExecutor(build_tool_registry(), context).execute('supervisor', 'inspect_request', {}).data
+    assert output['intent'] == 'create_deck'
 
 
 def test_questions_route_to_chat_even_with_slide_scope():

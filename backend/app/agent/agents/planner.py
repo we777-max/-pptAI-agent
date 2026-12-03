@@ -9,35 +9,56 @@ from ..provider import AgentProvider, AgentRequest, PlanResult
 from ..tools import ToolExecutor
 
 
-def semantic_outline(outline: DeckOutline, current: DeckIR) -> SemanticDeckOutline:
+def semantic_outline(
+    outline: DeckOutline, current: DeckIR, *, target_slide_id: str | None = None
+) -> SemanticDeckOutline:
     slides: list[SlidePlan] = []
+    target_real_index = (
+        next((i for i, s in enumerate(current.slides) if s.id == target_slide_id), None)
+        if target_slide_id
+        else None
+    )
     for index, item in enumerate(outline.slides):
-        slide_id = (
-            current.slides[index].id
-            if index < len(current.slides)
-            else f"slide-{index + 1}"
-        )
-        kind = _infer_slide_kind(item, index=index, total=len(outline.slides))
+        if target_slide_id and len(outline.slides) == 1 and target_real_index is not None:
+            slide_id = target_slide_id
+            real_index = target_real_index
+            real_total = len(current.slides)
+        else:
+            slide_id = (
+                current.slides[index].id
+                if index < len(current.slides)
+                else f"slide-{index + 1}"
+            )
+            real_index = index
+            real_total = len(outline.slides)
+        kind = _infer_slide_kind(item, index=real_index, total=real_total)
         slides.append(
             SlidePlan(
                 id=slide_id,
                 kind=kind,
-                title=item.title or f"第 {index + 1} 页",
+                title=item.title or f"第 {real_index + 1} 页",
                 intent=item.subtitle or "传达本页核心信息",
                 key_points=item.bullets[:8],
             )
         )
+    existing_theme = str(current.theme.get("name") or "").strip()
     return SemanticDeckOutline(
         title=outline.title or slides[0].title,
         narrative="从背景和目标展开，逐步说明核心内容，并以行动建议或总结收束。",
-        theme_hint="clean_business",
+        theme_hint=existing_theme if existing_theme and existing_theme != "mixed" else "clean_business",
         slides=slides,
     )
 
 
-def _theme_hint(request: AgentRequest) -> str:
-    # @模板 选中的模板 id 优先；没有显式模板时由 Visual Director 按关键词自动匹配。
-    return request.style_template or "clean_business"
+def _theme_hint(request: AgentRequest, current: DeckIR | None = None) -> str:
+    # @模板 选中的模板 id 优先；单页或已有 deck 修改时继承当前 deck 主题，避免单页突然变色。
+    if request.style_template:
+        return request.style_template
+    if current is not None:
+        existing = str(current.theme.get("name") or "").strip()
+        if existing and existing != "mixed":
+            return existing
+    return "clean_business"
 
 
 def _infer_slide_kind(item: OutlineSlide, *, index: int, total: int) -> str:
@@ -104,8 +125,10 @@ class PlannerAgent:
                 self.role, "read_attachment_excerpt", {"index": 0, "max_chars": 4000}
             )
         result = provider.plan(request, current)
-        outline = semantic_outline(result.outline, current)
-        theme_hint = _theme_hint(request)
+        outline = semantic_outline(
+            result.outline, current, target_slide_id=request.target_slide_id
+        )
+        theme_hint = _theme_hint(request, current)
         if theme_hint != outline.theme_hint:
             outline = outline.model_copy(update={"theme_hint": theme_hint})
         if request.target_slide_id and len(outline.slides) == 1:

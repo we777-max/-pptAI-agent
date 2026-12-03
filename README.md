@@ -1,6 +1,6 @@
 # PPT Agent Starter Monorepo
 
-这是一个面向“完整画布编辑器”的第一阶段可运行骨架。当前前端已经可以连接 `backend/`：新建 PPT 先进入居中的 Agent 创作页，消息通过 FastAPI + SSE 进入 LangGraph 兼容的 Agent 工作流。首次创作先生成可审阅的方案，用户确认后排版成 Deck IR、渲染 PPT 并切换到**只读预览画布**——所有修改统一通过右侧 AI 助手完成。支持 9 套内置风格模板（左侧模板库或输入框 `@` 引用），启用 PPTAgent 时整份生成默认输出高保真产物。未启动后端时仍保留本地演示降级模式，方便单独开发 UI。
+这是一个面向“完整画布编辑器”的第一阶段可运行骨架。当前前端已经可以连接 `backend/`：新建 PPT 先进入居中的 Agent 创作页，消息通过 FastAPI + SSE 进入 LangGraph 兼容的 Agent 工作流。首次创作先生成可审阅的方案，用户确认后排版成 Deck IR、渲染 PPT 并切换到画布。内置布局生成的 Deck 可直接在画布上逐元素编辑（拖动、改文字/颜色/大小），也可随时切到只读预览；PPTAgent 高保真 Deck 为保证版式还原强制只读，修改统一通过右侧 AI 助手完成。支持 9 套内置风格模板（左侧模板库或输入框 `@` 引用），启用 PPTAgent 时整份生成默认输出高保真产物。未启动后端时仍保留本地演示降级模式，方便单独开发 UI。
 
 ## 目录
 
@@ -107,7 +107,7 @@ pytest -q
 
 ### PPTAgent 创意排版（可选）
 
-`PPTAgent-main` 被接成独立的浏览器排版 Sidecar，不会替换现有业务 Agent、RAG、记忆或画布。启用后，新增的 Creative Designer Agent 为每页生成受控 HTML/CSS，Sidecar 使用 PPTAgent + Chromium 得到真实布局与预览，再把文本、形状和图片转回 Deck IR；因此生成后仍能在网页画布中逐元素编辑。模型生成的 HTML 禁止脚本、事件处理器、表单、远程资源和任意主机文件访问。
+`PPTAgent-main` 被接成独立的浏览器排版 Sidecar，不会替换现有业务 Agent、RAG、记忆或画布。启用后，新增的 Creative Designer Agent 为每页生成受控 HTML/CSS，Sidecar 使用 PPTAgent + Chromium 得到真实布局与预览，再把文本、形状和图片转回 Deck IR；非 artifact 模式下生成后仍能在网页画布中逐元素编辑，生成高保真 PPTX 产物时画布为只读预览。模型生成的 HTML 禁止脚本、事件处理器、表单、远程资源和任意主机文件访问。
 
 先启动 Sidecar：
 
@@ -145,11 +145,11 @@ npm install
 npm run dev
 ```
 
-然后打开 http://localhost:3000。页面结构：左侧是导航（模板库/参考资料/品牌规范/技能插件，悬停有用途提示）与历史项目；中间画布为**只读预览**（翻页、缩放、播放、导出），不提供元素级编辑；右侧 AI 助手面板是唯一的修改入口。
+然后打开 http://localhost:3000。页面结构：左侧是导航（模板库/参考资料/品牌规范/技能插件，悬停有用途提示）与历史项目；中间画布提供「可编辑 / 不可编辑」两种模式：内置布局生成的 Deck 默认可编辑，点击元素可拖动位置，右侧「元素编辑」面板可修改文字、字号、颜色、形状、图片并插入/删除元素，编辑后自动保存；高保真 Deck 强制只读（高保真由 PPTAgent 真实排版，视觉质量更高，但为保证版式还原不开放元素级编辑）。右侧 AI 助手始终可用。
 
 点击“新建 PPT”进入居中的 AI 创作页。输入框支持 `@` 引用：输入 `@` 会弹出「模板 + 技能」两组候选（支持 ↑/↓/Enter/Escape 键盘导航），选中模板后本次生成锁定该视觉风格，选中技能等于快速指定技能。技能下拉（创作页与 AI 面板各一处）直接显示技能描述与适用场景，不再只显示技术名称。首次提交创作需求后立即切换到编辑器并显示空白画布，Agent 在右侧生成方案（标题 + 每页布局、标题、要点）；点击“确认并生成 PPT”后，后端才把方案排版成 Deck IR、渲染并填充画布。对方案不满意可以直接继续输入修改要求，新方案会替换旧方案。
 
-编辑页的 Agent 输入框有“仅当前页 / 整份”范围开关：“仅当前页”只重做当前选中的页面（`target_slide_id`），其余页面原样保留；“整份”重新生成整套 slides（不经过方案确认）。同一会话会带上最近若干条历史消息（`AGENT_HISTORY_MESSAGES`，默认 12 条）。对话会先判断意图：明确的修改动作执行 PPT 修改；“这个方案怎么样？”等讨论进入 `chat` 模式，只回复建议、不改画布。两个输入框都支持 📎 上传附件：文档提取文本后随消息送给模型；图片先交给图片理解 Agent，Planner、Slide Writer 和 Visual Director 只读取它的结构化结论。
+编辑页的 Agent 输入框有“仅当前页 / 整份”范围开关：“仅当前页”只重做当前选中的页面（`target_slide_id`），其余页面原样保留；“整份”重新生成整套 slides（不经过方案确认）。对话先识别 `chat / plan / apply`：寒暄、提问和需求讨论直接调用模型对话；明确要求方案/大纲时，整合历史需求与附件生成待确认方案；明确修改 PPT 时执行画布修改。明确指令走快速规则，模糊表达由当前配置的模型结合历史判断，模型不可用时默认对话。会话记忆采用“早期对话增量摘要 + 最近消息”（`AGENT_HISTORY_MESSAGES` 默认 12 条），摘要保存在会话级 `agent_memories`，保留主题、受众、页数、风格、约束和用户纠正；每次运行固定上下文快照，确认方案时复用，不读入后续消息。两个输入框都支持 📎 上传附件：文档提取文本后随消息送给模型；图片先交给图片理解 Agent，Planner、Slide Writer 和 Visual Director 只读取它的结构化结论。
 
 右侧 Agent 面板把执行过程收敛为一张可展开的状态卡：运行时显示当前阶段和用时，结束后折叠为“共用时”；展开后可查看各角色开始/完成/耗时、图片用途结论，以及失败后的重试/降级与断线续连。前端会携带最后事件序号自动重连，后端按 `Last-Event-ID` 补发未收到的事件。输入框中 `Enter` 发送消息，`Shift+Enter` 换行（中文输入法组词时不会误发送）。导出按钮在高保真 Deck 上直接下载 PPTAgent 构建的 PPTX，其余 Deck 走内置渲染。后端没有运行时，前端会使用本地 Mock 结果。
 
@@ -170,7 +170,7 @@ npm run dev
 - `attachments`：上传文件的元数据、存储路径、解析后的文本及可复用的图片理解结论。
 - `deck_versions`：每次 AI 生成或修改后的语义内容、视觉说明和 Deck IR 快照，可作为后续回滚基础。
 - `knowledge_documents / knowledge_chunks`：参考资料（原灵感库）原文及可检索切片，返回片段时保留文档与序号引用；上传附件时可一键存入。
-- `agent_memories`：项目/会话级长期记忆，只自动保存用户明确要求“记住”的偏好。
+- `agent_memories`：项目/会话级记忆，自动记录用户明确表达的偏好，并保存隔离于其他会话的早期对话摘要；摘要只供本会话使用，不进入普通跨会话检索。
 - `brand_assets`：品牌规范库——颜色（主/辅色，硬覆盖模板配色）、字体（硬覆盖排版）、Logo、语气和规范文字，供 Planner、Visual 与 Reviewer 使用。
 - `agent_skills`：已安装的声明式技能、角色白名单与调用策略，不执行任意 Python/脚本。技能库提供现成 PPT 技能；项目根目录 `.dsh/skills` 与 `.agents/skills` 中的 `SKILL.md` 会被自动发现。
 - `mcp_servers / mcp_tools`：远程 HTTP MCP 服务、工具 schema、启用状态和角色权限。
@@ -204,7 +204,7 @@ python -c "from app.slide_ir import DeckIR; import json; print(json.dumps(DeckIR
 
 Agent 对话链路采用“Vision Intake + Supervisor 编排 + 专家 Agent + 确定性布局/渲染”的多 Agent 协作：
 
-1. 接口保存用户消息并把 run 绑定到准确的 `input_message_id`，避免同一会话并发消息串任务。空白 deck 的首次创作进入 `plan`，已有内容中的非修改性讨论进入 `chat`，其余编辑进入 `apply`。
+1. 接口保存用户消息并把 run 绑定到准确的 `input_message_id`，避免同一会话并发消息串任务。空白 deck 也可闲聊；明确创作先进入 `plan`，方案请求在已有 deck 中仍进入 `plan`，明确编辑进入 `apply`，其余对话进入 `chat`。
 2. `Vision Intake Agent` 只接收图片二进制，输出用途、摘要、可信度和是否要用户确认；其余角色只看结构化结论。
 3. `Supervisor Agent` 识别新建、整份修改、单页修改或换风格，并生成有预算和阶段边界的 `RunPlan`。
 4. 编排器先按请求检索相关知识切片、项目/会话记忆和品牌规范，再从已启用技能中按场景、关键词和调用策略选择少量相关 Skill；只有选中的完整技能说明会进入模型上下文。Planner 再读取有限历史、附件、图片结论和这些带来源上下文，生成 `DeckBrief` 与语义大纲。首次创作推送 `plan.proposed` 后停在 `awaiting_confirmation`，不写 Deck IR、不渲染。
@@ -216,7 +216,7 @@ Agent 对话链路采用“Vision Intake + Supervisor 编排 + 专家 Agent + �
 
 所有工具都集中在 `backend/app/agent/tools/` 注册，由 `ToolExecutor` 在运行时再次检查角色白名单。公共只读工具包括 run/deck/历史上下文；检索工具提供 RAG、记忆和品牌上下文；Skill 工具只返回受控工作规范；MCP 工具只有在服务、工具均启用且角色被授权时才允许调用。MCP HTTP 客户端优先使用 `2026-07-28` 无状态协议，并自动兼容 `2025-11-25` 初始化握手服务。Planner 可提交 brief/outline；Writer 只可读取页面计划并提交 `SlideContent`；Visual 只可读取模板/主题并提交 `VisualSpec`；Reviewer 只可执行质量检查并提交 `ReviewReport`。版本写入、Deck 更新和渲染属于系统能力，不注册给模型。
 
-用户提交新指令时，同一会话里尚未确认的旧方案会自动作废（`run.canceled`，`reason=superseded`）。
+用户提交新的生成或修改指令时，同一会话里尚未确认的旧方案会自动作废；闲聊保留待确认方案（`run.canceled`，`reason=superseded`）。
 
 进度通过 SSE 推送：按 `sequence` 断点续传（`Last-Event-ID`）、每 15 秒发送心跳、前端断线自动重连；`workflow.*`、`agent.task_*` 与 `tool.*` 事件可以还原完整执行链。`POST /api/v1/agent/runs/{run_id}/cancel` 可以请求取消，服务启动时会回收心跳过期的僵死 run。
 
