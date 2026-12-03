@@ -24,9 +24,10 @@ from app.slide_ir import DeckIR
 from tests.test_agent_service import _seed
 
 
-def test_template_catalog_exposes_nine_profiles():
+def test_template_catalog_exposes_ten_profiles():
     catalog = template_catalog()
-    assert len(catalog) == len(STYLE_PROFILES) == 9
+    assert len(catalog) == len(STYLE_PROFILES) == 10
+    assert "defense_corp" in {item["id"] for item in catalog}
     assert {item["id"] for item in catalog} == {profile.id for profile in STYLE_PROFILES}
     for item in catalog:
         # 每个模板必须有中文名、描述和完整配色，供下拉与 @ 弹窗直接展示。
@@ -112,3 +113,36 @@ def test_style_template_locks_visual_theme(db_session, test_settings):
         slide.metadata.get("style_family") == "oriental_classic"
         for slide in generated.slides
     )
+
+
+def test_defense_corp_template_renders_rich_html_and_pptx(db_session, test_settings):
+    _, deck, _, run, _ = _seed(
+        db_session, target_slide_id=None, mode="plan", blank=True
+    )
+    message = db_session.scalar(
+        select(AgentMessage).where(
+            AgentMessage.session_id == run.session_id, AgentMessage.role == "user"
+        )
+    )
+    run.input_message_id = message.id
+    run.result_json = {"style_template": "defense_corp"}
+    db_session.commit()
+
+    run_agent(run.id, db_session, test_settings)
+    run.status = "queued"
+    run.current_step = "queued"
+    run.heartbeat_at = utcnow()
+    db_session.commit()
+    apply_agent_plan(run.id, db_session, test_settings)
+    db_session.refresh(deck)
+
+    generated = DeckIR.model_validate(deck.ir_json)
+    assert generated.theme.get("name") == "defense_corp"
+    assert len(generated.slides) >= 3
+    cover_html = str(generated.slides[0].metadata.get("rich_html") or "")
+    assert "def-cover" in cover_html
+    assert "#0B1736" in cover_html
+    body_html = str(generated.slides[1].metadata.get("rich_html") or "")
+    assert "#F6F8FC" in body_html
+    assert "#2856D6" in body_html
+    assert deck.pptx_path is not None

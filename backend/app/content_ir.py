@@ -114,6 +114,7 @@ class VisualSpec(StrictModel):
         "playful_pop",
         "organic_nature",
         "academic_editorial",
+        "defense_corp",
     ] = "clean_business"
     composition: Literal[
         "editorial",

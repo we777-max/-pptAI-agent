@@ -235,6 +235,15 @@ THEME_PALETTES: dict[str, dict[str, str]] = {
         "secondary": "#C94C4C",
         "surface": "#E5ECF5",
     },
+    "defense_corp": {
+        "background": "#F6F8FC",
+        "ink": "#0B1736",
+        "body": "#374151",
+        "muted": "#6B7280",
+        "accent": "#2856D6",
+        "secondary": "#0EA5E9",
+        "surface": "#FFFFFF",
+    },
 }
 
 

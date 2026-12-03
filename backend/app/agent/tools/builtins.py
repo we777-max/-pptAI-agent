@@ -406,19 +406,11 @@ def list_layout_templates(_: ToolContext, __: EmptyInput) -> PayloadOutput:
 
 
 def list_themes(_: ToolContext, __: EmptyInput) -> PayloadOutput:
+    from ..design_language import STYLE_PROFILES
+
     return PayloadOutput(
         data={
-            "themes": [
-                "clean_business",
-                "dark_business",
-                "soft_gradient",
-                "oriental_classic",
-                "neo_tech",
-                "editorial_luxury",
-                "playful_pop",
-                "organic_nature",
-                "academic_editorial",
-            ]
+            "themes": [profile.theme for profile in STYLE_PROFILES],
         }
     )
 

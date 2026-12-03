@@ -8,7 +8,7 @@ from ...content_ir import (
     SlideContent,
     VisualSpec,
 )
-from ..design_language import StyleProfile, select_style_profile
+from ..design_language import StyleProfile, profile_by_theme, select_style_profile
 from ..tools import ToolExecutor
 
 _HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}\b|#[0-9A-Fa-f]{3}\b")
@@ -78,15 +78,18 @@ class VisualDirectorAgent:
         )
         for skill in [item for item in skills if item.get("name") in preferred_skills]:
             tools.execute(self.role, "invoke_skill", {"name": skill["name"]})
-        # 显式 @模板 的 id 优先于大纲默认值；select_style_profile 对命名 hint 有 +8 权重。
-        effective_hint = (
+        # 用户显式选择的 @模板 直接锁定，避免被正文关键词冲掉。
+        explicit_template = (
             tools.context.style_template
             or getattr(tools.context.request, "style_template", None)
-            or outline.theme_hint
         )
-        profile = select_style_profile(
-            tools.context.request, effective_hint, has_brand=bool(brand)
-        )
+        if explicit_template and explicit_template in themes:
+            profile = profile_by_theme(explicit_template)
+        else:
+            effective_hint = explicit_template or outline.theme_hint
+            profile = select_style_profile(
+                tools.context.request, effective_hint, has_brand=bool(brand)
+            )
         if profile.theme not in themes:
             profile = select_style_profile(tools.context.request, has_brand=bool(brand))
         # 品牌色/字体是硬约束：无论选中哪套模板，都直接覆盖默认配色与字体。

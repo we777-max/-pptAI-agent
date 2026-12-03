@@ -90,6 +90,8 @@ def _split_item(text: str) -> tuple[str, str]:
 
 
 def _style_archetype(style_family: str) -> str:
+    if style_family == "defense_corp":
+        return "defense"
     if style_family in {"neo_tech", "dark_business"}:
         return "tech"
     if style_family == "oriental_classic":
@@ -121,7 +123,16 @@ def _base_css(
     glow_a = _hex_rgba(accent, 0.24 if dark else 0.10)
     glow_b = _hex_rgba(secondary, 0.20 if dark else 0.08)
 
-    if archetype == "editorial":
+    if archetype == "defense":
+        slide_bg = bg
+        card_bg = "#FFFFFF"
+        card_border = "#D8E0F0"
+        grid_display = "none"
+        card_radius = "12px"
+        card_shadow = "0 4px 16px rgba(11, 23, 54, 0.06)"
+        card_top_h = "4px"
+        top_bar_h = "6px"
+    elif archetype == "editorial":
         slide_bg = f"linear-gradient(180deg, {bg} 0%, {_hex_rgba(surface, 0.45)} 100%)"
         grid_display = "none"
         card_radius = "8px"
@@ -193,14 +204,15 @@ def _base_css(
       background: linear-gradient(90deg, {accent}, {secondary});
     }}
     .header {{
-      position: relative; z-index: 2; margin-bottom: 24px;
+      position: relative; z-index: 2; margin-bottom: 22px;
       display: flex; flex-direction: column; gap: 8px;
-      {f'padding-bottom: 14px; border-bottom: 1.5px solid {_hex_rgba(ink, 0.12)};' if archetype in {'editorial', 'oriental'} else ''}
+      {f'padding-bottom: 14px; border-bottom: 1.5px solid {_hex_rgba(ink, 0.12)};' if archetype in {'editorial', 'oriental', 'defense'} else ''}
     }}
     .eyebrow-row {{
       display: flex; align-items: center; gap: 10px;
-      font-size: 12px; font-weight: 700; letter-spacing: 0.14em;
+      font-size: 12px; font-weight: 700; letter-spacing: 0.12em;
       text-transform: uppercase; color: {accent};
+      {'align-self: flex-start; padding: 4px 12px; border-radius: 999px; background: #EAF0FF;' if archetype == 'defense' else ''}
     }}
     .eyebrow-dot {{
       width: 8px; height: 8px; border-radius: {'2px' if archetype in {'editorial', 'oriental'} else '50%'};
@@ -246,9 +258,10 @@ def _base_css(
     }}
     .page-pill {{
       padding: 3px 10px; border-radius: {'4px' if archetype in {'editorial', 'oriental'} else '999px'};
-      background: {_hex_rgba(surface, 0.85)};
-      border: 1px solid {_hex_rgba(muted, 0.25)};
-      font-weight: 600;
+      background: {'#EAF0FF' if archetype == 'defense' else _hex_rgba(surface, 0.85)};
+      border: 1px solid {'#C7D6FA' if archetype == 'defense' else _hex_rgba(muted, 0.25)};
+      {'color: ' + accent + ';' if archetype == 'defense' else ''}
+      font-weight: 700;
     }}
     """
 
@@ -278,6 +291,109 @@ def _render_cover_html(
     )
     title_text = title or deck_title or "演示文稿"
     title_fs = 54 if len(title_text) <= 16 else 44 if len(title_text) <= 28 else 36
+
+    if style_family == "defense_corp":
+        cards = bullets[:4] or ([subtitle] if subtitle else ["多智能体协同", "系统架构设计", "工程落地验证", "总结与展望"])
+        right_cards_html = ""
+        for idx, raw in enumerate(cards[:4]):
+            head, detail = _split_item(raw)
+            if not head:
+                head = f"核心要点 0{idx + 1}"
+                detail = raw
+            right_cards_html += (
+                '<div class="def-item">'
+                f'<div class="def-item-title">0{idx + 1} · {escape(head[:22])}</div>'
+                f'<div class="def-item-desc">{escape(detail[:62])}</div>'
+                "</div>"
+            )
+        def_css = f"""
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        html, body {{
+          width: 1280px; height: 720px; overflow: hidden;
+          font-family: '{body_font}', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+          background: #0B1736; color: #FFFFFF; -webkit-font-smoothing: antialiased;
+        }}
+        .def-cover {{
+          position: relative; width: 1280px; height: 720px; overflow: hidden;
+          background: linear-gradient(135deg, #0B1736 0%, #10214A 100%);
+          padding: 58px 60px 54px 76px;
+          display: grid; grid-template-columns: 1.32fr 0.68fr; gap: 40px; align-items: stretch;
+        }}
+        .def-left-bar {{
+          position: absolute; top: 0; bottom: 0; left: 0; width: 15px;
+          background: linear-gradient(180deg, {accent}, {secondary});
+        }}
+        .def-main {{
+          display: flex; flex-direction: column; justify-content: center; gap: 22px;
+        }}
+        .def-badge {{
+          align-self: flex-start; padding: 7px 16px; border-radius: 999px;
+          background: #1C3570; border: 1px solid #2F529E;
+          color: #93C5FD; font-size: 13px; font-weight: 700; letter-spacing: 0.08em;
+        }}
+        .def-title {{
+          font-family: '{display_font}', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+          font-size: {min(title_fs, 48)}px; font-weight: 800; line-height: 1.22;
+          color: #FFFFFF; letter-spacing: -0.02em;
+        }}
+        .def-rule {{
+          width: 92px; height: 5px; border-radius: 99px;
+          background: linear-gradient(90deg, {accent}, {secondary});
+        }}
+        .def-sub {{
+          font-size: 19px; line-height: 1.58; color: #CBD5E1; max-width: 720px;
+        }}
+        .def-meta-box {{
+          margin-top: 12px; padding: 18px 22px; border-radius: 12px;
+          background: #112248; border: 1px solid #243E78;
+          display: flex; flex-wrap: wrap; gap: 10px 26px;
+          font-size: 13.5px; color: #E2E8F0;
+        }}
+        .def-meta-box strong {{ color: #93C5FD; font-weight: 700; }}
+        .def-panel {{
+          background: #162B5B; border: 1.5px solid #284584; border-radius: 16px;
+          padding: 26px 24px; display: flex; flex-direction: column; gap: 14px;
+        }}
+        .def-panel-head {{
+          font-size: 18px; font-weight: 800; color: #FFFFFF;
+        }}
+        .def-panel-rule {{
+          width: 68px; height: 4px; border-radius: 99px; background: {secondary};
+          margin-bottom: 4px;
+        }}
+        .def-items {{
+          flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+        }}
+        .def-item {{
+          flex: 1; padding: 14px 16px; border-radius: 11px;
+          background: #1E366E; border: 1px solid rgba(125, 211, 252, 0.16);
+          display: flex; flex-direction: column; justify-content: center; gap: 6px;
+        }}
+        .def-item-title {{
+          font-size: 14.5px; font-weight: 700; color: #7DD3FC;
+        }}
+        .def-item-desc {{
+          font-size: 13px; line-height: 1.42; color: #E2E8F0;
+        }}
+        """
+        return f"""<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>{def_css}</style></head>
+        <body><div class="def-cover"><div class="def-left-bar"></div>
+          <div class="def-main">
+            <div class="def-badge">ENTERPRISE DEFENSE · 工程答辩与项目汇报</div>
+            <h1 class="def-title">{escape(title_text)}</h1>
+            <div class="def-rule"></div>
+            <p class="def-sub">{escape(subtitle or "结构化工程答辩与专业项目演示")}</p>
+            <div class="def-meta-box">
+              <span><strong>风格体系：</strong>企业答辩蓝</span>
+              <span><strong>演示主题：</strong>{escape((deck_title or title_text)[:28])}</span>
+            </div>
+          </div>
+          <div class="def-panel">
+            <div class="def-panel-head">核心内容速览</div>
+            <div class="def-panel-rule"></div>
+            <div class="def-items">{right_cards_html}</div>
+          </div>
+        </div></body></html>"""
     extra_css = f"""
     .cover-wrap {{
       position: relative; z-index: 2; flex: 1;

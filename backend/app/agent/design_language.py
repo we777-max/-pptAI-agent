@@ -301,6 +301,43 @@ STYLE_PROFILES: tuple[StyleProfile, ...] = (
         ),
     ),
     StyleProfile(
+        id="defense_corp",
+        theme="defense_corp",
+        keywords=(
+            "答辩",
+            "毕业答辩",
+            "课程答辩",
+            "实训",
+            "企业蓝",
+            "企业答辩",
+            "工程汇报",
+            "项目答辩",
+            "答辩蓝",
+        ),
+        palette={
+            "background": "#F6F8FC",
+            "ink": "#0B1736",
+            "body": "#374151",
+            "muted": "#6B7280",
+            "accent": "#2856D6",
+            "secondary": "#0EA5E9",
+            "surface": "#FFFFFF",
+        },
+        display_font="Microsoft YaHei",
+        body_font="Microsoft YaHei",
+        art_direction="企业级深海蓝答辩风；深蓝科技封面配浅灰白高密度圆角卡片正文、顶部蓝青色带与清晰编号体系，专为答辩与工程技术汇报打造",
+        shape_language="深蓝封面主视觉、浅蓝胶囊标签、白底细边框卡片、深色流程条与清晰分隔线",
+        background_treatment="封面深海蓝 (#0B1736)，正文浅灰白 (#F6F8FC) 配纯白卡片形成高对比阅读层次",
+        image_treatment="清晰界面截图配规范图注、零拉伸畸变",
+        compositions=(
+            "data_story",
+            "comparison_matrix",
+            "process_flow",
+            "editorial",
+            "split_focus",
+        ),
+    ),
+    StyleProfile(
         id="clean_business",
         theme="clean_business",
         keywords=(
@@ -369,9 +406,13 @@ def profile_by_theme(theme: str) -> StyleProfile:
     )
 
 
-# 面向用户的模板目录：把 9 套风格档案暴露成可 @ 引用的模板。
+# 面向用户的模板目录：把 10 套风格档案暴露成可 @ 引用的模板。
 # 值为 (中文名, 一句话描述)；描述同时用于前端下拉和 @ 弹窗展示。
 TEMPLATE_LABELS: dict[str, tuple[str, str]] = {
+    "defense_corp": (
+        "企业答辩蓝",
+        "深海蓝科技封面配浅灰白企业卡片正文，高密度结构化排版，专为课程/毕业答辩与工程汇报打造",
+    ),
     "neo_tech": (
         "新科技",
         "深空蓝紫、发光数据轨迹与几何网格，适合科技、AI、数字化主题",
