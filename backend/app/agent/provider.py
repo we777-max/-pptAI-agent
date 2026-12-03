@@ -1367,5 +1367,5 @@ def _deck_summary(deck: DeckIR) -> str:
         ]
         texts = [text for text in texts if not re.fullmatch(r"\d+\s*/\s*\d+", text)]
         if texts:
-            lines.append(f"第 {index + 1} 页：" + " / ".join(texts[:5]))
+            lines.append(f"第 {index + 1} 页：" + " / ".join(texts[:8]))
     return "\n".join(lines) or "（空白演示文稿）"

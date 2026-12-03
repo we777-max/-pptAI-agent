@@ -64,3 +64,11 @@ def test_action_commands_still_route_to_tasks():
     assert not is_chat_request(
         "做一份产品发布会 PPT", target_slide_id=None, deck_is_blank=True
     )
+    assert not is_chat_request(
+        "在封面加上姓名魏志宇和班级24软件工程2班",
+        target_slide_id="slide-1",
+        deck_is_blank=False,
+    )
+    assert not is_chat_request(
+        "补充汇报人信息", target_slide_id="slide-1", deck_is_blank=False
+    )
