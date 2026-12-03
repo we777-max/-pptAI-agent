@@ -291,9 +291,9 @@ function AgentThinkingCard({
   trace: AgentTrace[];
   variant?: 'creation' | 'panel';
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(busy);
   useEffect(() => {
-    if (busy) setExpanded(true);
+    setExpanded(busy);
   }, [busy]);
 
   if (!busy && trace.length === 0) return null;
@@ -1443,6 +1443,11 @@ function App() {
     setSelectedSlideId('slide-1');
     setJob(null);
     setAgentBusy(false);
+    setAgentConnection('disconnected');
+    setAgentActivity('');
+    setAgentElapsedMs(0);
+    setAgentTrace([]);
+    setStreamingReply(null);
     setPendingPlan(null);
     setAgentPrompt('');
     setAgentAttachments([]);
@@ -1530,6 +1535,11 @@ function App() {
     setPendingPlan(null);
     setAgentScope('slide');
     setAgentBusy(false);
+    setAgentConnection('disconnected');
+    setAgentActivity('');
+    setAgentElapsedMs(0);
+    setAgentTrace([]);
+    setStreamingReply(null);
     setAgentPrompt('');
     setAgentAttachments([]);
     setSelectedTemplate(null);
